@@ -588,7 +588,8 @@ void Bc250ResetDevice(_In_ const PVOID MiniportDeviceContext)
     BC250_DEVICE* device = (BC250_DEVICE*)MiniportDeviceContext;
 
     if (device == NULL || !AdapterOwnerIs(device->PhysicalDeviceObject)) return;
-    if (device->Liverpool) return;  // nothing of the hardware was changed, so nothing goes back
+    // Liverpool: nothing of the display was changed, so nothing goes back; the engines of stage 1 are halted.
+    if (device->Liverpool) { LiverpoolStageQuiesce(device); return; }
     DcnCursorOffQuiet(device);      // the hardware pointer is ours too: register writes only (dcn_cursor.c)
     if (device->Modeset.PipeChanged || device->RuntimeDisplayChanged)
     {
@@ -641,7 +642,7 @@ BOOLEAN Bc250InterruptRoutine(_In_ const PVOID MiniportDeviceContext, _In_ ULONG
     BC250_DEVICE* device = (BC250_DEVICE*)MiniportDeviceContext;
     BOOLEAN ih, vsync, hpd;
 
-    if (device->Liverpool) return FALSE;    // no source of ours is enabled, and an acknowledge is a register write
+    if (device->Liverpool) return LiverpoolInterrupt(device);   // FALSE unless stage 1 enabled the interrupt ring
     ProgressEnter(ProgressSiteIsr);     // interlocked stores only (hang.c): allowed at DIRQL
     InterlockedExchange64(&device->InterruptLastTime, (LONG64)KeQueryInterruptTime());
     InterlockedIncrement(&device->InterruptCount);
@@ -655,7 +656,7 @@ BOOLEAN Bc250InterruptRoutine(_In_ const PVOID MiniportDeviceContext, _In_ ULONG
 
 void Bc250DpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
-    if (((BC250_DEVICE*)MiniportDeviceContext)->Liverpool) return;
+    if (((BC250_DEVICE*)MiniportDeviceContext)->Liverpool) { LiverpoolDpc((BC250_DEVICE*)MiniportDeviceContext); return; }
     ProgressEnter(ProgressSiteDeviceDpc);
     IhDpc((BC250_DEVICE*)MiniportDeviceContext);
     WddmGpuFence((BC250_DEVICE*)MiniportDeviceContext); // stage C: the vectors are consumed, the fence memory says whose they were
@@ -789,8 +790,8 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
 {
     BC250_DEVICE* device=(BC250_DEVICE*)MiniportDeviceContext;
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_DEVICE_NOT_READY;
-    // Liverpool: the firmware's scan-out is kept in every power state this driver is told about; no register.
-    if (device->Liverpool) return STATUS_SUCCESS;
+    // Liverpool: the firmware's scan-out is kept in every power state this driver is told about.
+    if (device->Liverpool) return LiverpoolSetPowerState(device, DeviceUid, DevicePowerState);
     // BD-059: down for a system sleep or shutdown ends the GPU DWM session while the registry is still up (registry
     // only, before any hardware step); the way back to D0 marks it again if devices still use the path.
     if (DeviceUid==DISPLAY_ADAPTER_HW_ID && DevicePowerState!=PowerDeviceD0)

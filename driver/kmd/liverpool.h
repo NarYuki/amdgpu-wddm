@@ -35,5 +35,18 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
 NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device);
 NTSTATUS LiverpoolStopAndRelease(_Inout_ BC250_DEVICE* Device, _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo);
 void LiverpoolRemoveDevice(_Inout_ BC250_DEVICE* Device);
+NTSTATUS LiverpoolSetPowerState(_Inout_ BC250_DEVICE* Device, ULONG DeviceUid, DEVICE_POWER_STATE State);
+// Stage 1, the engine bring-up behind Ps4GpuStage (liverpool_hw.c). All of these do nothing at stage 0.
+void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device);       // the request and the crash record; before the guard
+void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG BarBytes, BOOLEAN InterruptIsMessage);
+void LiverpoolStageStop(_Inout_ BC250_DEVICE* Device);          // orderly: engines halted, record cleared
+void LiverpoolStageQuiesce(_Inout_ BC250_DEVICE* Device);       // DxgkDdiResetDevice: register writes only, any IRQL
+void LiverpoolStageConfirm(_Inout_ BC250_DEVICE* Device);       // the start is healthy: record cleared
+void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device);
+void LiverpoolStageRemove(_Inout_ BC250_DEVICE* Device);
+BOOLEAN LiverpoolInterrupt(_In_ BC250_DEVICE* Device);          // pnp.c, the interrupt routine
+void LiverpoolDpc(_In_ BC250_DEVICE* Device);                   // pnp.c, the DPC routine
+// psp.c: the directory of this driver image, as the operating system handed it over in DriverEntry.
+HANDLE PspFirmwareDirectory(void);
 // display.c: after a present reached the framebuffer; confirms the start for the boot-loop guard. PASSIVE_LEVEL.
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device);

@@ -53,6 +53,12 @@ NTSTATUS PspDriverInit(_In_ PDRIVER_OBJECT DriverObject)
     return IoGetDriverDirectory(DriverObject, DriverDirectoryImage, 0, &g_FirmwareDirectory);
 }
 
+// liverpool_ucode.c reads its firmware files from the same directory, by the same rule.
+HANDLE PspFirmwareDirectory(void)
+{
+    return g_FirmwareDirectory;
+}
+
 void PspDriverCleanup(void)
 {
     if (g_FirmwareDirectory != NULL) {

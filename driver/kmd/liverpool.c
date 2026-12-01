@@ -24,6 +24,7 @@
 // the first minute of the desktop. It does not cover a driver that runs while the screen stays black.
 #include "bc250kmd.h"
 #include "state_kernel.h"
+#include "liverpool_hw.h"
 
 // ---- the console log -----------------------------------------------------------------------------------------
 
@@ -154,13 +155,14 @@ static BOOLEAN ProbeInterrupt(_In_ const BC250_DEVICE* Device, _Out_ BOOLEAN* Me
 
 // The register BAR by the rule of mmio.c: what configuration space says BAR5 holds must be a memory resource of
 // the list PnP translated for this device.
-static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Start)
+static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Start, _Out_ ULONG* Bytes)
 {
     PCM_RESOURCE_LIST list = Device->DeviceInfo.TranslatedResourceList;
     ULONG bar = 0, read = 0, i, j;
     NTSTATUS status;
 
     Start->QuadPart = 0;
+    *Bytes = 0;
     status = Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG, &bar,
                                                 LVP_BAR5_CONFIG_OFFSET, sizeof(bar), &read);
     if (!NT_SUCCESS(status) || read != sizeof(bar)) return NT_SUCCESS(status) ? STATUS_DEVICE_DATA_ERROR : status;
@@ -172,6 +174,7 @@ static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* 
             if (d->Type == CmResourceTypeMemory && d->u.Memory.Length >= LVP_PROBE_BYTES &&
                 d->u.Memory.Start.HighPart == 0 && d->u.Memory.Start.LowPart == (bar & ~0xFul)) {
                 *Start = d->u.Memory.Start;
+                *Bytes = d->u.Memory.Length;
                 return STATUS_SUCCESS;
             }
         }
@@ -183,7 +186,8 @@ static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* 
 // questions a black screen raises first: is the CRTC the firmware lit still running, is it scanning out the
 // surface dxgkrnl handed over, and can the GPU interrupt this driver. Only the last one can refuse the start.
 // A probe that cannot find or map BAR5 says so and refuses nothing: the display path needs no register.
-static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device)
+static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Bar, _Out_ ULONG* BarBytes,
+                               _Out_ BOOLEAN* Message)
 {
     PHYSICAL_ADDRESS bar;
     const UCHAR* mmio;
@@ -193,8 +197,12 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device)
     BOOLEAN message = FALSE, interrupt;
     NTSTATUS status;
 
+    Bar->QuadPart = 0;
+    *BarBytes = 0;
     interrupt = ProbeInterrupt(Device, &message);
-    status = ProbeFindBar(Device, &bar);
+    *Message = interrupt && message;
+    status = ProbeFindBar(Device, &bar, BarBytes);
+    if (NT_SUCCESS(status)) *Bar = bar;
     if (!NT_SUCCESS(status)) {
         GuardLog("liverpool: probe skipped, BAR5 not identified 0x%08X", (ULONG)status);
         return STATUS_SUCCESS;
@@ -265,8 +273,9 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 {
     ULONGLONG now;
 
-    UNREFERENCED_PARAMETER(Device);
-    if (g_Confirmed || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    LiverpoolStagePresented(Device);
+    if (g_Confirmed) return;
     now = KeQueryInterruptTime();
     if (g_Presents == 0) g_FirstPresent = now;
     if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS) g_Presents++;
@@ -276,6 +285,7 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
     g_Confirmed = TRUE;
     GuardLog("liverpool: presents for %u s, confirming this start 0x%08X", LIVERPOOL_CONFIRM_SECONDS,
              (ULONG)GuardConfirmStartDurable());
+    LiverpoolStageConfirm(Device);
 }
 
 // ---- the device life cycle ------------------------------------------------------------------------------------
@@ -283,7 +293,9 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INFO StartInfo,
                               _In_ PDXGKRNL_INTERFACE Interface, _Out_ PULONG Sources, _Out_ PULONG Children)
 {
-    ULONG pci = 0, bytes = 0;
+    ULONG pci = 0, bytes = 0, barBytes = 0;
+    PHYSICAL_ADDRESS bar;
+    BOOLEAN message = FALSE;
     NTSTATUS status;
 
     // The durable state first, as on the BC-250: nothing below may run on an unpublished generation (pnp.c).
@@ -295,9 +307,13 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     GuardStage(StageStartEnter);
     GuardLogKeepEpisode(L"start");
     GuardRecordStartAttempt();
+    // Stage 1: what Ps4GpuStage asks for and whether an earlier attempt at it died (liverpool_hw.c). Before the
+    // guard, because the first start after such a death takes the dead start's count back.
+    LiverpoolStagePrepare(Device);
     // The boot-loop guard, durable: counted and flushed before the first thing that could take the machine down.
     status = GuardCheckAndCountStart(TRUE);
     if (!NT_SUCCESS(status)) {
+        LiverpoolStageStop(Device);     // nothing ran: the record of this start goes
         GuardStage(StageRefusedByGuard);
         GuardStartStep(L"BootLoopGuard");
         GuardRecordStartRefused(status);
@@ -381,7 +397,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     GuardStage(StageStartFramebufferMapped);
 
     GuardStartStep(L"LiverpoolProbe");
-    status = LiverpoolProbe(Device);
+    status = LiverpoolProbe(Device, &bar, &barBytes, &message);
     if (!NT_SUCCESS(status)) goto failed;
 
     // The one mode: the POST geometry with unspecified frequencies, the display-only form (FullWddm is FALSE, so
@@ -390,6 +406,10 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     status = DisplayPrepareInheritedTiming(Device);
     if (!NT_SUCCESS(status)) goto failed;
     ModesetStart(Device);
+    // Stage 1, when asked for: the engines behind the display. It cannot fail the start; whatever it could not
+    // bring up is taken down again and the device starts as it does at stage 0 (liverpool_hw.c).
+    GuardStartStep(L"LiverpoolStage");
+    LiverpoolStageRun(Device, bar, barBytes, message);
     GuardStage(StageStartMmioDone);
 
     InterlockedExchange(&Device->RetainedPowerPhase, BC250_POWER_ACTIVE);
@@ -398,7 +418,8 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     *Children = 1;
     GuardStage(StageStartDone);
     GuardRecordStartStarted();
-    GuardLog("liverpool: started, display-only, no register written");
+    GuardLog("liverpool: started, display-only, %s", Device->LiverpoolHw != NULL && ((LVP_HW*)Device->LiverpoolHw)->Reached != 0 ?
+             "stage 1 engines behind it" : "no register written");
     return STATUS_SUCCESS;
 
 failed:
@@ -420,6 +441,9 @@ NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
     GuardRecordStopBegin(Device);
     GuardStage(StageStopEnter);
     GuardLogKeepEpisode(L"stop");
+    // The engines of stage 1 first, halted in the reverse of their start, then the display's own state. The
+    // display registers are not part of either.
+    LiverpoolStageStop(Device);
     Device->InheritedSignalValid = FALSE;
     Device->SystemDisplayReady = FALSE;
     // Nothing of the display was changed, so there is nothing to restore for the next owner.
@@ -461,7 +485,18 @@ NTSTATUS LiverpoolStopAndRelease(_Inout_ BC250_DEVICE* Device, _Out_ PDXGK_DISPL
 void LiverpoolRemoveDevice(_Inout_ BC250_DEVICE* Device)
 {
     (void)LiverpoolStopDevice(Device);
+    LiverpoolStageRemove(Device);
     StartHealthRemove(Device);
     InteropRemove(Device);
     DisplayUnmapFramebuffer(Device);
+}
+
+// Every power state keeps the firmware's scan-out, which needs nothing from this driver. The engines of stage 1 do
+// not survive a device power-down and this stage has no resume for them, so the adapter leaving D0 is an orderly
+// end for them: halted, GART as found, crash record cleared. They come back with the next device start.
+NTSTATUS LiverpoolSetPowerState(_Inout_ BC250_DEVICE* Device, ULONG DeviceUid, DEVICE_POWER_STATE State)
+{
+    if (DeviceUid == DISPLAY_ADAPTER_HW_ID && State != PowerDeviceD0 && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        LiverpoolStageStop(Device);
+    return STATUS_SUCCESS;
 }

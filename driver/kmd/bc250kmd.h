@@ -538,6 +538,7 @@ typedef struct _BC250_DEVICE {
     BC250_QUERY_LOG QueryLog;
     // liverpool.h: a device of a Liverpool image (PS4, PCI 1002:9923). Set in AddDevice, never on a BC-250 image.
     BOOLEAN Liverpool;
+    PVOID LiverpoolHw;      // liverpool_hw.h: the chip layer of stage 1; NULL while Ps4GpuStage has never been above 0
 } BC250_DEVICE;
 
 #include "liverpool.h"

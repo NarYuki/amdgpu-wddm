@@ -1,0 +1,414 @@
+// PlayStation 4 "Liverpool", stage 1: BAR5, GPU-visible memory, rings, and the sequence of levels with its
+// unwind and its crash record. liverpool_hw.h names the other files.
+//
+// The levels are cumulative and come from one REG_DWORD, Ps4GpuStage, in the driver's software key (the key an
+// INF's HKR,, writes; set-stage.cmd on the console changes it). 0, absent or unreadable is stage 0: this file then
+// allocates nothing, maps nothing and reads nothing.
+//   1  map BAR5 read/write; verify the memory controller's state, reads only          (liverpool_gmc.c)
+//   2  enable the GART for VMID 0, table in the last 2 MiB of VRAM                    (liverpool_gmc.c)
+//   3  program and enable the interrupt ring                                          (liverpool_ih.c)
+//   4  load the RLC and CP microcode, start both, GFX ring test, fence by interrupt   (liverpool_gfx.c)
+//   5  load the SDMA microcode, start both engines, ring tests                        (liverpool_sdma.c)
+// That is the order of Linux's IP blocks for this chip. A level that fails says FAIL with the registers that
+// matter, everything this start brought up is taken down again in reverse order, and the device starts as the
+// stage 0 display driver. The display path never depends on any of it.
+//
+// The crash record. A level that hangs the machine or bugchecks would do so at every boot. So before the first
+// access of level 1 the start writes and flushes "level N is being tried" into the driver's persistent state (the
+// key the boot-loop guard counts in, guard.c), together with the arm value of the request. The record goes away
+// when the start is confirmed healthy (liverpool.c, 60 s of presents) or stopped in an orderly way. A start that
+// finds the record of the same arm value knows that attempt died: it runs at stage 0, and it stays at stage 0 at
+// every later start until set-stage.cmd writes a new arm value. The first start after such a death also clears
+// the boot-loop guard's count, because the death is accounted for here and must not add up to a refused start.
+#include "bc250kmd.h"
+#include "state_kernel.h"
+#include "liverpool_hw.h"
+
+#define LVP_VALUE_STAGE      L"Ps4GpuStage"
+#define LVP_VALUE_ARM        L"Ps4GpuStageArm"
+#define LVP_VALUE_TRYING     L"Ps4GpuStageTrying"
+#define LVP_VALUE_TRYING_ARM L"Ps4GpuStageTryingArm"
+#define LVP_MMIO_MIN_BYTES   0x40000u       // GRBM_GFX_INDEX is at byte 0x30800
+
+// ---- BAR5 ------------------------------------------------------------------------------------------------------
+
+ULONG LvpRead(_In_ LVP_HW* Hw, ULONG Reg)
+{
+    if (Hw->Mmio == NULL || (ULONGLONG)Reg * 4 + 4 > Hw->MmioBytes) {
+        InterlockedIncrement(&Hw->OutOfRange);
+        return 0xFFFFFFFFu;
+    }
+    return READ_REGISTER_ULONG((PULONG)(ULONG_PTR)(Hw->Mmio + (SIZE_T)Reg * 4));
+}
+
+void LvpWrite(_In_ LVP_HW* Hw, ULONG Reg, ULONG Value)
+{
+    if (Hw->Mmio == NULL || (ULONGLONG)Reg * 4 + 4 > Hw->MmioBytes) {
+        InterlockedIncrement(&Hw->OutOfRange);
+        return;
+    }
+    // Counted, not logged: this is called at every IRQL, and a refusal is a bug of this driver that the level
+    // sequence reports once at its end.
+    if (!LvpWriteAllowed(Reg)) {
+        InterlockedIncrement(&Hw->WritesRefused);
+        return;
+    }
+    WRITE_REGISTER_ULONG((PULONG)(ULONG_PTR)(Hw->Mmio + (SIZE_T)Reg * 4), Value);
+}
+
+BOOLEAN LvpWait(_In_ LVP_HW* Hw, ULONG Reg, ULONG Mask, ULONG Value)
+{
+    ULONG waited;
+    for (waited = 0; waited < LVP_POLL_US; waited += 10) {
+        if ((LvpRead(Hw, Reg) & Mask) == Value) return TRUE;
+        KeStallExecutionProcessor(10);
+    }
+    return (LvpRead(Hw, Reg) & Mask) == Value;
+}
+
+// ---- memory the GPU sees -----------------------------------------------------------------------------------------
+
+NTSTATUS LvpMemAllocate(_Out_ LVP_MEM* Mem, ULONG Bytes)
+{
+    PHYSICAL_ADDRESS low, high, boundary;
+
+    RtlZeroMemory(Mem, sizeof(*Mem));
+    Bytes = (Bytes + LVP_GPU_PAGE_SIZE - 1) & ~(LVP_GPU_PAGE_SIZE - 1);
+    low.QuadPart = 0;
+    high.QuadPart = (LONGLONG)(LVP_PTE_ADDR_MASK | 0xFFF);  // what a page table entry of this chip can name
+    boundary.QuadPart = 0;
+    // Ordinary cached memory: the GART entries carry SNOOPED (LVP_PTE_FLAGS_SYSTEM), as on Linux.
+    Mem->Va = MmAllocateContiguousNodeMemory(Bytes, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
+    if (Mem->Va == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Mem->Va, Bytes);
+    Mem->Pa = MmGetPhysicalAddress(Mem->Va);
+    Mem->Bytes = Bytes;
+    return STATUS_SUCCESS;
+}
+
+void LvpMemFree(_Inout_ LVP_MEM* Mem)
+{
+    if (Mem->Va != NULL) MmFreeContiguousMemory(Mem->Va);
+    RtlZeroMemory(Mem, sizeof(*Mem));
+}
+
+// ---- rings -------------------------------------------------------------------------------------------------------
+
+NTSTATUS LvpRingCreate(_In_ LVP_HW* Hw, _Out_ LVP_RING* Ring, _In_z_ const char* Name, ULONG Bytes, ULONG AlignMask,
+                       ULONG Nop)
+{
+    NTSTATUS status;
+
+    RtlZeroMemory(Ring, sizeof(*Ring));
+    Ring->Name = Name;
+    status = LvpMemAllocate(&Ring->Mem, Bytes);
+    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &Ring->Mem);
+    if (!NT_SUCCESS(status)) {
+        LvpMemFree(&Ring->Mem);
+        return status;
+    }
+    Ring->Data = (volatile ULONG*)Ring->Mem.Va;
+    Ring->Dwords = Bytes / 4;
+    Ring->AlignMask = AlignMask;
+    Ring->Nop = Nop;
+    LvpRingReset(Ring);
+    return STATUS_SUCCESS;
+}
+
+void LvpRingDestroy(_In_ LVP_HW* Hw, _Inout_ LVP_RING* Ring)
+{
+    LvpGartUnmap(Hw, &Ring->Mem);
+    LvpMemFree(&Ring->Mem);
+    Ring->Data = NULL;
+    Ring->Dwords = 0;
+}
+
+void LvpRingReset(_Inout_ LVP_RING* Ring)       // amdgpu_ring_clear_ring: all nops, pointers at 0
+{
+    ULONG i;
+    for (i = 0; i < Ring->Dwords; i++) Ring->Data[i] = Ring->Nop;
+    Ring->Wptr = 0;
+}
+
+BOOLEAN LvpRingSubmit(_In_ LVP_HW* Hw, _Inout_ LVP_RING* Ring, _In_reads_(Count) const ULONG* Dwords, ULONG Count)
+{
+    const ULONG pad = LvpRingPad(Ring->Wptr + Count, Ring->AlignMask);
+    ULONG i;
+
+    if (Ring->Data == NULL || Count + pad > LvpRingFree(Ring->Wptr, Ring->GetRptr(Hw, Ring), Ring->Dwords)) return FALSE;
+    for (i = 0; i < Count; i++) Ring->Data[(Ring->Wptr + i) & (Ring->Dwords - 1)] = Dwords[i];
+    for (i = 0; i < pad; i++) Ring->Data[(Ring->Wptr + Count + i) & (Ring->Dwords - 1)] = Ring->Nop;
+    Ring->Wptr = (Ring->Wptr + Count + pad) & (Ring->Dwords - 1);
+    KeMemoryBarrier();      // the ring contents before the pointer that makes the engine read them
+    Ring->SetWptr(Hw, Ring);
+    return TRUE;
+}
+
+// ---- the registry ------------------------------------------------------------------------------------------------
+
+static NTSTATUS ReadValue(HANDLE Key, PCWSTR Name, _Out_ ULONG* Value)
+{
+    union { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)]; } buffer;
+    UNICODE_STRING name;
+    ULONG length = 0;
+    NTSTATUS status;
+
+    *Value = 0;
+    RtlInitUnicodeString(&name, Name);
+    status = ZwQueryValueKey(Key, &name, KeyValuePartialInformation, &buffer.Info, sizeof(buffer), &length);
+    if (!NT_SUCCESS(status)) return status;
+    if (buffer.Info.Type != REG_DWORD || buffer.Info.DataLength != sizeof(ULONG)) return STATUS_OBJECT_TYPE_MISMATCH;
+    RtlCopyMemory(Value, buffer.Info.Data, sizeof(ULONG));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS WriteValue(HANDLE Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, Name);
+    return ZwSetValueKey(Key, &name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static void DeleteValue(HANDLE Key, PCWSTR Name)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, Name);
+    (void)ZwDeleteValueKey(Key, &name);
+}
+
+// The request: the driver's software key, read only.
+static void ReadRequest(_In_ BC250_DEVICE* Device, _Out_ ULONG* Level, _Out_ ULONG* Arm)
+{
+    HANDLE key = NULL;
+    NTSTATUS status, levelStatus = STATUS_UNSUCCESSFUL;
+
+    *Level = *Arm = 0;
+    status = IoOpenDeviceRegistryKey(Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_QUERY_VALUE, &key);
+    if (NT_SUCCESS(status)) {
+        levelStatus = ReadValue(key, LVP_VALUE_STAGE, Level);
+        (void)ReadValue(key, LVP_VALUE_ARM, Arm);
+        ZwClose(key);
+    }
+    if (!NT_SUCCESS(levelStatus)) *Level = 0;
+    GuardLog("liverpool: stage: Ps4GpuStage %lu arm 0x%08X (key 0x%08X value 0x%08X)", *Level, *Arm, (ULONG)status,
+             (ULONG)levelStatus);
+}
+
+static NTSTATUS RecordWrite(ULONG Level, ULONG Arm)
+{
+    HANDLE key;
+    NTSTATUS status = DriverStateOpenData(&key);
+
+    if (!NT_SUCCESS(status)) return status;
+    status = WriteValue(key, LVP_VALUE_TRYING_ARM, Arm);
+    if (NT_SUCCESS(status)) status = WriteValue(key, LVP_VALUE_TRYING, Level);
+    if (NT_SUCCESS(status)) status = ZwFlushKey(key);       // on the disk before the level it names runs
+    ZwClose(key);
+    return status;
+}
+
+static void RecordClear(void)
+{
+    HANDLE key;
+    NTSTATUS status = DriverStateOpenData(&key);
+
+    if (!NT_SUCCESS(status)) return;
+    DeleteValue(key, LVP_VALUE_TRYING);
+    DeleteValue(key, LVP_VALUE_TRYING_ARM);
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+}
+
+// ---- the level sequence ------------------------------------------------------------------------------------------
+
+static void Teardown(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
+{
+    // Linux's hw_fini order, the reverse of the bring-up: SDMA, GFX, IH, GMC.
+    LvpSdmaStop(Hw, Quiet);
+    LvpGfxStop(Hw, Quiet);
+    LvpIhStop(Hw, Quiet);
+    LvpGartDisable(Hw, Quiet);
+    if (Quiet) return;      // bugcheck or hibernate: registers only, the memory stays where the engines last saw it
+    LvpUcodeFree(Hw);
+    if (Hw->Mmio != NULL) {
+        MmUnmapIoSpace((PVOID)(ULONG_PTR)Hw->Mmio, Hw->MmioBytes);
+        Hw->Mmio = NULL;
+    }
+    Hw->Reached = 0;
+}
+
+void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
+{
+    ULONG requested, arm, recordLevel = 0, recordArm = 0, zero = 0;
+    LVP_STAGE_DECISION decision;
+    BOOLEAN present = FALSE;
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    HANDLE key;
+    NTSTATUS status;
+
+    if (hw != NULL) hw->Level = 0;
+    ReadRequest(Device, &requested, &arm);
+    status = DriverStateOpenData(&key);
+    if (NT_SUCCESS(status)) {
+        present = NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING, &recordLevel)) &&
+                  NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING_ARM, &recordArm));
+        decision = LvpStageDecide(requested, arm, present, recordLevel, recordArm);
+        if (decision.FirstAfterDeath) {
+            // Answered once: marked, and the guard's count of the dead start taken back, both on the disk.
+            NTSTATUS mark = WriteValue(key, LVP_VALUE_TRYING, recordLevel | LVP_RECORD_HANDLED);
+            NTSTATUS count = WriteValue(key, L"UnconfirmedStarts", zero);
+            NTSTATUS flush = ZwFlushKey(key);
+            GuardLog("liverpool: stage: the attempt at level %lu did not survive; record 0x%08X guard 0x%08X flush 0x%08X",
+                     recordLevel, (ULONG)mark, (ULONG)count, (ULONG)flush);
+        }
+        ZwClose(key);
+    } else {
+        // Without the state key no record can be written either, so no level may run.
+        decision = LvpStageDecide(0, arm, FALSE, 0, 0);
+        GuardLog("liverpool: stage: state key 0x%08X, stage 0", (ULONG)status);
+    }
+    if (decision.Died)
+        GuardLog("liverpool: stage: level %lu died under arm 0x%08X; stage 0 until set-stage arms it again",
+                 recordLevel & ~LVP_RECORD_HANDLED, recordArm);
+    if (requested > LVP_STAGE_MAX) GuardLog("liverpool: stage: level %lu is not known, stage 0", requested);
+    if (decision.Level == 0) return;
+
+    if (hw == NULL) {
+        // Once per device object and never freed before the remove: the interrupt routine reads it without a lock,
+        // and whether dxgkrnl has the interrupt connected outside a started device is not documented.
+        hw = (LVP_HW*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*hw), LVP_TAG);
+        if (hw == NULL) return;
+        hw->Device = Device;
+        KeInitializeSpinLock(&hw->IhLock);
+        Device->LiverpoolHw = hw;
+    }
+    hw->Level = decision.Level;
+    hw->Recorded = hw->Confirmed = FALSE;
+    // The record, under this arm value, before anything of level 1.
+    status = RecordWrite(hw->Level, arm);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: stage: the crash record could not be written 0x%08X, stage 0", (ULONG)status);
+        hw->Level = 0;
+        return;
+    }
+    hw->Recorded = TRUE;
+}
+
+void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG BarBytes, BOOLEAN InterruptIsMessage)
+{
+    static const struct { ULONG Level; const char* Name; NTSTATUS (*Run)(LVP_HW*); } steps[] = {
+        { 1, "memory controller verify", LvpGmcVerify },
+        { 2, "GART enable", LvpGartEnable },
+        { 3, "interrupt ring", LvpIhStart },
+        { 4, "RLC, CP and GFX ring", LvpGfxStart },
+        { 5, "SDMA", LvpSdmaStart },
+    };
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG i;
+
+    if (hw == NULL || hw->Level == 0) return;
+    hw->Reached = 0;
+    hw->WritesRefused = hw->OutOfRange = 0;
+    hw->InterruptIsMessage = InterruptIsMessage;
+    hw->MmioPhysical = Bar;
+    hw->MmioBytes = BarBytes;
+    if (Bar.QuadPart == 0 || BarBytes < LVP_MMIO_MIN_BYTES) {
+        GuardLog("liverpool: stage: FAIL BAR5 0x%llX is %lu bytes, %lu needed", (ULONGLONG)Bar.QuadPart, BarBytes,
+                 LVP_MMIO_MIN_BYTES);
+        hw->Level = 0;
+        return;
+    }
+    hw->Mmio = (volatile UCHAR*)MmMapIoSpaceEx(Bar, BarBytes, PAGE_READWRITE | PAGE_NOCACHE);
+    if (hw->Mmio == NULL) {
+        GuardLog("liverpool: stage: FAIL BAR5 not mapped");
+        hw->Level = 0;
+        return;
+    }
+    GuardLog("liverpool: stage: level %lu requested, BAR5 0x%llX mapped read/write, %lu bytes", hw->Level,
+             (ULONGLONG)Bar.QuadPart, BarBytes);
+    for (i = 0; i < RTL_NUMBER_OF(steps) && steps[i].Level <= hw->Level; i++) {
+        GuardStartSubStep(NULL);
+        status = steps[i].Run(hw);
+        // A refused or out-of-range access fails the step that made it, whatever the step itself concluded.
+        if (NT_SUCCESS(status) && (hw->WritesRefused != 0 || hw->OutOfRange != 0)) status = STATUS_ACCESS_VIOLATION;
+        GuardLog("liverpool: stage %lu %s: %s 0x%08X (refused writes %ld, out of range %ld)", steps[i].Level,
+                 steps[i].Name, NT_SUCCESS(status) ? "PASS" : "FAIL", (ULONG)status, hw->WritesRefused, hw->OutOfRange);
+        if (!NT_SUCCESS(status)) break;
+        hw->Reached = steps[i].Level;
+    }
+    if (!NT_SUCCESS(status)) {
+        Teardown(hw, FALSE);
+        hw->Level = 0;
+        GuardLog("liverpool: stage: everything taken down again, this start continues as stage 0");
+        return;
+    }
+    GuardLog("liverpool: stage: running at level %lu", hw->Reached);
+}
+
+// Orderly stop, or the unwind of a failed start. The record goes: this attempt ended alive.
+void LiverpoolStageStop(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+
+    if (hw == NULL) return;
+    if (hw->Mmio != NULL) {
+        Teardown(hw, FALSE);
+        GuardLog("liverpool: stage: engines halted, GART as found, BAR5 unmapped");
+    }
+    if (hw->Recorded && !hw->Confirmed) RecordClear();
+    hw->Recorded = FALSE;
+    hw->Level = 0;
+}
+
+// DxgkDdiResetDevice: high IRQL, on the way to a bugcheck screen or to hibernation. Register writes only.
+void LiverpoolStageQuiesce(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    if (hw != NULL && hw->Mmio != NULL) Teardown(hw, TRUE);
+}
+
+void LiverpoolStageConfirm(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+
+    if (hw == NULL || !hw->Recorded || hw->Confirmed) return;
+    RecordClear();
+    hw->Confirmed = TRUE;
+    GuardLog("liverpool: stage: level %lu confirmed healthy, crash record cleared", hw->Reached);
+}
+
+void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    if (hw != NULL && hw->Mmio != NULL && hw->DeferredPending) LvpGfxDeferredTest(hw);
+}
+
+void LiverpoolStageRemove(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    if (hw == NULL) return;
+    LiverpoolStageStop(Device);
+    Device->LiverpoolHw = NULL;
+    ExFreePoolWithTag(hw, LVP_TAG);
+}
+
+// The interrupt of the device: its one MSI message. Nothing but the IH ring of level 3 raises it.
+BOOLEAN LiverpoolInterrupt(_In_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+
+    if (hw == NULL || !InterlockedCompareExchange(&hw->IhEnabled, 0, 0)) return FALSE;
+    InterlockedIncrement(&hw->IhInterrupts);
+    if (Device->Dxgk.DxgkCbQueueDpc != NULL) (void)Device->Dxgk.DxgkCbQueueDpc(Device->Dxgk.DeviceHandle);
+    return TRUE;
+}
+
+void LiverpoolDpc(_In_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+
+    if (hw == NULL || !InterlockedCompareExchange(&hw->IhEnabled, 0, 0)) return;
+    InterlockedIncrement(&hw->IhDpcs);
+    LvpIhDrain(hw);
+}
