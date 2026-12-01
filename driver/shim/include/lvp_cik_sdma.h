@@ -1,4 +1,6 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* SPDX-License-Identifier: MIT */
+/* Derived in part from the MIT-licensed Linux amdgpu driver (cik_sdma.c, Copyright Advanced Micro Devices, Inc.);
+ * usable outside the PolyForm-NC tree it is compiled into. */
 /*
  * Liverpool (PS4, GCN2, CIK SDMA 2.1): the SDMA packets the paging builders of this tree emit, in the CIK form.
  *

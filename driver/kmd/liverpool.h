@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Liverpool (PS4) chip layer of the ps4gpu port. Derived in part from the MIT-licensed Linux amdgpu driver
+// (Copyright Advanced Micro Devices, Inc.); usable outside the PolyForm-NC tree it is compiled into.
 // PlayStation 4 "Liverpool" (PCI 1002:9923, GCN2 / Sea Islands, DCE 8), stage 0: the display-only table on the
 // scan-out the firmware lit, with no register write at all. liverpool.c says what that means and why.
 //

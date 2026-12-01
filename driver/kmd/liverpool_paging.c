@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Liverpool (PS4) chip layer of the ps4gpu port. Derived in part from the MIT-licensed Linux amdgpu driver
+// (Copyright Advanced Micro Devices, Inc.); usable outside the PolyForm-NC tree it is compiled into.
 // PlayStation 4 "Liverpool", level 7: what DxgkDdiBuildPagingBuffer needs from the SDMA engines.
 //
 // The paging operations of a WDDM driver come down to four things an engine must do with memory: copy a range

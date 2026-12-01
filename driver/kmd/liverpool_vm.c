@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Liverpool (PS4) chip layer of the ps4gpu port. Derived in part from the MIT-licensed Linux amdgpu driver
+// (Copyright Advanced Micro Devices, Inc.); usable outside the PolyForm-NC tree it is compiled into.
 // PlayStation 4 "Liverpool", level 6: the per-process address spaces (VMID 1 to 15) and an indirect buffer in one.
 //
 // This is the mechanism a WDDM submission stands on: a two-level page table of the process in VRAM, the CP told to
