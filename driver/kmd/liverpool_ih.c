@@ -54,6 +54,10 @@ NTSTATUS LvpIhStart(_Inout_ LVP_HW* Hw)
     wptrAddress = Hw->Ih.Gpu + LVP_IH_RING_BYTES;
     Hw->IhRptr = 0;
     Hw->IhInterrupts = Hw->IhDpcs = Hw->IhEntries = Hw->IhEop = Hw->IhSdmaTrap = Hw->IhOther = Hw->IhOverflows = 0;
+    RtlZeroMemory((PVOID)Hw->IhSource, sizeof(Hw->IhSource));
+    RtlZeroMemory(Hw->IhSourceData, sizeof(Hw->IhSourceData));
+    Hw->IhSince = KeQueryInterruptTime();
+    Hw->IhReported = FALSE;
     Hw->SavedInterruptCntl = LvpRead(Hw, LVP_mmINTERRUPT_CNTL);
     Hw->SavedInterruptCntl2 = LvpRead(Hw, LVP_mmINTERRUPT_CNTL2);
     Hw->IhProgrammed = TRUE;
@@ -95,6 +99,39 @@ NTSTATUS LvpIhStart(_Inout_ LVP_HW* Hw)
     return STATUS_SUCCESS;
 }
 
+// The display controller's interrupt sources, as the DCE 8 source id list names them (ivsrcid_vislands30.h): ids 1 to
+// 6 are the per-CRTC vertical blank and line interrupts, 7 to 18 alternate V_UPDATE and page flip for CRTC 1 to 6, 19
+// to 24 are each CRTC's vertical interrupts 0 to 2 and external timing events (told apart by the data word), 42 is
+// hot plug. This driver enables none of them and writes no display register to disable one: what the firmware left
+// enabled arrives, is counted and is acknowledged with the ring's read pointer like every other entry. On the console
+// this was written on, CRTC 1's V_UPDATE (7) and vertical interrupt (19) come once a frame each.
+static const char* SourceName(ULONG Source)
+{
+    if (Source >= 1 && Source <= 6) return "vblank/vline";
+    if (Source >= 7 && Source <= 18) return (Source & 1) ? "V_UPDATE" : "page flip";
+    if (Source >= 19 && Source <= 24) return "vertical interrupt/ext timing";
+    if (Source == 42) return "hot plug";
+    return "?";
+}
+
+void LvpIhReport(_Inout_ LVP_HW* Hw, _In_z_ const char* When)
+{
+    const ULONG seconds = (ULONG)((KeQueryInterruptTime() - Hw->IhSince) / 10000000ull);
+    ULONG source, lines = 0;
+
+    Hw->IhReported = TRUE;
+    GuardLog("liverpool: ih: %s, %lu s: %ld interrupts, %ld entries (eop %ld, sdma %ld, other %ld), overflows %ld", When,
+             seconds, Hw->IhInterrupts, Hw->IhEntries, Hw->IhEop, Hw->IhSdmaTrap, Hw->IhOther, Hw->IhOverflows);
+    for (source = 0; source < RTL_NUMBER_OF(Hw->IhSource) && lines < 8; source++) {
+        const LONG count = Hw->IhSource[source];
+        if (count == 0) continue;
+        lines++;
+        GuardLog("liverpool: ih: source %lu (%s) %ld entries, %ld per 10 s, last data 0x%X: firmware-enabled display interrupt, drained",
+                 source, SourceName(source), count, seconds ? (LONG)((LONGLONG)count * 10 / seconds) : 0,
+                 Hw->IhSourceData[source]);
+    }
+}
+
 // amdgpu_ih_process with cik_ih's callbacks. DISPATCH_LEVEL or below.
 void LvpIhDrain(_Inout_ LVP_HW* Hw)
 {
@@ -123,6 +160,10 @@ void LvpIhDrain(_Inout_ LVP_HW* Hw)
             LvpIhDecode(words, &entry);
             InterlockedIncrement(&Hw->IhEntries);
             InterlockedExchange(&Hw->IhLastSource, (LONG)entry.Source);
+            if (entry.Source < RTL_NUMBER_OF(Hw->IhSource)) {
+                InterlockedIncrement(&Hw->IhSource[entry.Source]);
+                Hw->IhSourceData[entry.Source] = entry.Data;
+            }
             if (entry.Source == LVP_IH_SRC_CP_EOP) InterlockedIncrement(&Hw->IhEop);
             else if (entry.Source == LVP_IH_SRC_SDMA_TRAP) InterlockedIncrement(&Hw->IhSdmaTrap);
             else InterlockedIncrement(&Hw->IhOther);
@@ -144,8 +185,7 @@ void LvpIhStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
     if (programmed && Hw->Mmio != NULL) {
         LvpWrite(Hw, LVP_mmINTERRUPT_CNTL, Hw->SavedInterruptCntl);
         LvpWrite(Hw, LVP_mmINTERRUPT_CNTL2, Hw->SavedInterruptCntl2);
-        GuardLog("liverpool: ih: stopped after %ld interrupts, %ld DPCs, %ld entries (eop %ld, sdma %ld, other %ld, last %ld)",
-                 Hw->IhInterrupts, Hw->IhDpcs, Hw->IhEntries, Hw->IhEop, Hw->IhSdmaTrap, Hw->IhOther, Hw->IhLastSource);
+        LvpIhReport(Hw, "stopped");
     }
     Hw->IhProgrammed = FALSE;
     Hw->IhWptr = NULL;

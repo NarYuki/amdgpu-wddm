@@ -388,7 +388,11 @@ void LiverpoolStageConfirm(_Inout_ BC250_DEVICE* Device)
 void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device)
 {
     LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
-    if (hw != NULL && hw->Mmio != NULL && hw->DeferredPending) LvpGfxDeferredTest(hw);
+    if (hw == NULL || hw->Mmio == NULL) return;
+    if (hw->DeferredPending) LvpGfxDeferredTest(hw);
+    // Once per start, five seconds in: what arrives in the interrupt ring without anybody having asked for it.
+    if (InterlockedCompareExchange(&hw->IhEnabled, 0, 0) && !hw->IhReported &&
+        KeQueryInterruptTime() - hw->IhSince > 50000000ull) LvpIhReport(hw, "after the start");
 }
 
 void LiverpoolStageRemove(_Inout_ BC250_DEVICE* Device)

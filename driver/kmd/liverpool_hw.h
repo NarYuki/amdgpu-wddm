@@ -101,6 +101,12 @@ typedef struct _LVP_HW {
     BOOLEAN IhProgrammed;
     volatile LONG IhInterrupts, IhDpcs, IhEntries, IhEop, IhSdmaTrap, IhOther, IhOverflows;
     volatile LONG IhLastSource;
+    // Per source id below 64, where the display controller's sources are: how many entries, and the last one's data
+    // word. The firmware leaves display interrupts of CRTC 0 enabled; they arrive here and are counted, no more.
+    volatile LONG IhSource[64];
+    ULONG IhSourceData[64];
+    ULONGLONG IhSince;              // interrupt time at the enable
+    BOOLEAN IhReported;
     ULONG SavedInterruptCntl, SavedInterruptCntl2;
 
     // Firmware.
@@ -152,6 +158,7 @@ NTSTATUS LvpVmSetPageTable(_In_ LVP_HW* Hw, ULONG Vmid, ULONGLONG TableMc);
 // ---- liverpool_ih.c --------------------------------------------------------------------------------------------
 NTSTATUS LvpIhStart(_Inout_ LVP_HW* Hw);                    // level 3
 void LvpIhStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
+void LvpIhReport(_Inout_ LVP_HW* Hw, _In_z_ const char* When);     // the per-source counts, one line; PASSIVE_LEVEL
 void LvpIhDrain(_Inout_ LVP_HW* Hw);                        // the DPC's work; also callable at PASSIVE_LEVEL
 
 // ---- liverpool_ucode.c -----------------------------------------------------------------------------------------
