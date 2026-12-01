@@ -55,7 +55,7 @@ enum {
 };
 
 #define LVP_GFX_RING_BYTES  0x10000u
-#define LVP_SDMA_RING_BYTES 0x10000u
+#define LVP_SDMA_RING_BYTES 0x40000u     // cik_sdma: 256 KiB, the most RB_WPTR (bits 2..17) can address
 #define LVP_IH_RING_BYTES   0x10000u
 #define LVP_GART_BYTES      0x20000000ull   // 512 MiB of GPU address space at MC 0, as Linux sets up on this chip
 #define LVP_GART_PAGES      ((ULONG)(LVP_GART_BYTES / LVP_GPU_PAGE_SIZE))
@@ -133,7 +133,17 @@ typedef struct _LVP_HW {
     // SDMA.
     LVP_RING Sdma[2];
     BOOLEAN SdmaTouched, SdmaRunning;
+
+    // Stage 2, the full WDDM table (liverpool_wddm.c): the paging node on SDMA0.
+    LVP_MEM PagingFence;            // the SDMA fence slots gfx.c's builders and fences name (BC250_SDMA_FENCE_SLOTS)
+    LVP_MEM PagingIb;               // the WRITE packets of the job in flight (WRITE does not run from the ring)
+    unsigned int* PagingScratch;    // nonpaged: one job's ring words
+    BOOLEAN PagingStarted;          // GfxLiverpoolStart succeeded: GfxLiverpoolStop is owed
+    volatile LONG PagingJobs, PagingRefused, PagingWrites, PagingTraps;
+    ULONGLONG PagingLargest;        // dwords of the largest job
 } LVP_HW;
+
+void LvpWddmRelease(_Inout_ LVP_HW* Hw);   // liverpool_wddm.c: after SDMA is halted (Teardown)
 
 // ---- liverpool_hw.c --------------------------------------------------------------------------------------------
 ULONG LvpRead(_In_ LVP_HW* Hw, ULONG Reg);

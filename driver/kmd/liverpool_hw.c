@@ -32,7 +32,7 @@
 // 0 while the full WDDM table has no Liverpool implementation behind it: the table is then armed, decided and
 // logged exactly as it will be, and the load stays on the display-only table.
 #ifndef LVP_FULL_TABLE_BUILT
-#define LVP_FULL_TABLE_BUILT 0
+#define LVP_FULL_TABLE_BUILT 1
 #endif
 #define LVP_MMIO_MIN_BYTES   0x40000u       // GRBM_GFX_INDEX is at byte 0x30800
 
@@ -236,6 +236,11 @@ static void RecordClear(void)
 // armed arm value stays on the display-only table, at every load, until set-stage.cmd arms a new attempt.
 static BOOLEAN g_EntryFullTable;
 
+BOOLEAN LiverpoolFullTable(void)
+{
+    return g_EntryFullTable;
+}
+
 BOOLEAN LiverpoolEntryFullTable(void)
 {
     ULONG arm = 0, recordLevel = 0, recordArm = 0;
@@ -283,6 +288,7 @@ static void Teardown(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
 {
     // Linux's hw_fini order, the reverse of the bring-up: SDMA, GFX, IH, GMC.
     LvpSdmaStop(Hw, Quiet);
+    if (!Quiet) LvpWddmRelease(Hw);     // the paging node's memory, now that SDMA no longer reads it
     LvpGfxStop(Hw, Quiet);
     LvpVmStop(Hw, Quiet);       // after the CP is halted: nothing runs in VMID 1 any more
     LvpIhStop(Hw, Quiet);
@@ -321,7 +327,8 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
     if (NT_SUCCESS(status)) {
         present = NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING, &recordLevel)) &&
                   NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING_ARM, &recordArm));
-        decision = LvpStageDecide(requested, arm, present, recordLevel, recordArm);
+        decision = LvpStageDecide(g_EntryFullTable && requested == LVP_STAGE_FULL_TABLE ? LVP_STAGE_MAX : requested, arm,
+                                  present, recordLevel, recordArm);
         if (decision.FirstAfterDeath) {
             // Answered once: marked, and the guard's count of the dead start taken back, both on the disk.
             NTSTATUS mark = WriteValue(key, LVP_VALUE_TRYING, recordLevel | LVP_RECORD_HANDLED);
@@ -484,4 +491,7 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
     if (hw == NULL || !InterlockedCompareExchange(&hw->IhEnabled, 0, 0)) return;
     InterlockedIncrement(&hw->IhDpcs);
     LvpIhDrain(hw);
+    // Stage 2: the paging node's fence is memory; read it on every interrupt (its own trap, and the display's
+    // vertical interrupts the firmware left on, ~60 a second, as a backstop). Reads Device->Wddm itself.
+    if (Device->FullWddm) { WddmGpuFencePaging(Device); LiverpoolFullReport(Device); }
 }

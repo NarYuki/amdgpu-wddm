@@ -83,7 +83,17 @@ BOOLEAN LiverpoolSetting(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
     static const WCHAR enable[] = L"Enable";
     ULONG i;
 
+    // Stage 2, the full table: the gates of upstream's full table that a Liverpool device runs with, and nothing
+    // more. GPU virtual addressing and the paging node (on SDMA0, liverpool_wddm.c); the present as a CPU copy into
+    // the firmware's scan-out (no flip, no display register); 4 KiB mappings. Every other gate stays closed.
+    static const struct { PCWSTR Name; ULONG Value; } full[] = {
+        { L"EnableGpuVa", 1 }, { L"EnablePagingNode", 1 }, { L"EnablePresentBlit", 1 }, { L"LargePages", 0 },
+    };
+
     *Value = 0;
+    if (LiverpoolFullTable())
+        for (i = 0; i < RTL_NUMBER_OF(full); i++)
+            if (wcscmp(Name, full[i].Name) == 0) { *Value = full[i].Value; return TRUE; }
     for (i = 0; i < RTL_NUMBER_OF(enable) - 1; i++) if (Name[i] != enable[i]) break;
     if (i == RTL_NUMBER_OF(enable) - 1) return TRUE;
     for (i = 0; i < RTL_NUMBER_OF(closed); i++) if (wcscmp(Name, closed[i]) == 0) return TRUE;
@@ -290,6 +300,37 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 
 // ---- the device life cycle ------------------------------------------------------------------------------------
 
+// Stage 2: upstream's WddmStart on top of the engines stage 1 brought up (levels 1 to 7 ran just before). The VRAM
+// geometry is the memory controller's, as level 1 read it. The display stays the firmware's scan-out: Device->Mmio
+// stays NULL, so every register helper of upstream's display code refuses, and no flip is enabled (the present is
+// the CPU copy, EnablePresentBlit). The chip-facing calls of WddmStart come to liverpool_wddm.c.
+static NTSTATUS LiverpoolStartFull(_Inout_ BC250_DEVICE* Device, BOOLEAN Message)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    NTSTATUS status;
+
+    if (hw == NULL || hw->Reached < 7 || !hw->IhEnabled) {
+        GuardLog("liverpool: full table: FAIL, stage 1 reached level %lu, 7 needed", hw != NULL ? hw->Reached : 0ul);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Device->InterruptIsMessage = Message;
+    Device->VramPhysical.QuadPart = (LONGLONG)hw->VramCpu;
+    Device->VramMcBase = hw->VramMc;
+    Device->VramLength = hw->VramBytes;
+    Device->VramEnabled = TRUE;
+    WddmLevelStart(Device);
+    GuardLog("liverpool: full table: VRAM CPU 0x%llX MC 0x%llX %llu MiB; display writes impossible: Mmio %p dcn %u flip %u",
+             (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramMcBase, Device->VramLength >> 20, (PVOID)Device->Mmio,
+             (UINT)Device->DcnWriteEnabled, (UINT)Device->VidPnFlipEnabled);
+    if (Device->Mmio != NULL || Device->DcnWriteEnabled || Device->VidPnFlipEnabled || Device->MmioWriteEnabled)
+        return STATUS_INVALID_DEVICE_STATE;     // the guarantee above, checked rather than assumed
+    GuardStartStep(L"WddmStart");
+    status = WddmStart(Device);
+    GuardLog("liverpool: full table: WddmStart 0x%08X, full %u", (ULONG)status, (UINT)Device->FullWddm);
+    if (NT_SUCCESS(status) && !Device->FullWddm) status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    return status;
+}
+
 NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INFO StartInfo,
                               _In_ PDXGKRNL_INTERFACE Interface, _Out_ PULONG Sources, _Out_ PULONG Children)
 {
@@ -411,6 +452,10 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     GuardStartStep(L"LiverpoolStage");
     LiverpoolStageRun(Device, bar, barBytes, message);
     GuardStage(StageStartMmioDone);
+    if (LiverpoolFullTable()) {
+        status = LiverpoolStartFull(Device, message);
+        if (!NT_SUCCESS(status)) goto failed;
+    }
 
     InterlockedExchange(&Device->RetainedPowerPhase, BC250_POWER_ACTIVE);
     Device->Started = TRUE;
@@ -418,6 +463,9 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     *Children = 1;
     GuardStage(StageStartDone);
     GuardRecordStartStarted();
+    if (Device->FullWddm)
+        GuardLog("liverpool: started, FULL WDDM TABLE, paging node on SDMA0, CPU present into the firmware scan-out");
+    else
     GuardLog("liverpool: started, display-only, %s", Device->LiverpoolHw != NULL && ((LVP_HW*)Device->LiverpoolHw)->Reached != 0 ?
              "stage 1 engines behind it" : "no register written");
     return STATUS_SUCCESS;
@@ -441,8 +489,12 @@ NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
     GuardRecordStopBegin(Device);
     GuardStage(StageStopEnter);
     GuardLogKeepEpisode(L"stop");
-    // The engines of stage 1 first, halted in the reverse of their start, then the display's own state. The
-    // display registers are not part of either.
+    // Stage 2 first: upstream's WddmStop drains the paging node and frees the table's state, then the paging node
+    // itself goes. The engines of stage 1 next, halted in the reverse of their start, then the display's own state.
+    // The display registers are not part of any of it.
+    if (Device->Wddm != NULL) WddmStop(Device);
+    if (Device->Gfx != NULL) GfxLiverpoolStop(Device);
+    Device->FullWddm = FALSE;
     LiverpoolStageStop(Device);
     Device->InheritedSignalValid = FALSE;
     Device->SystemDisplayReady = FALSE;
@@ -496,6 +548,12 @@ void LiverpoolRemoveDevice(_Inout_ BC250_DEVICE* Device)
 // end for them: halted, GART as found, crash record cleared. They come back with the next device start.
 NTSTATUS LiverpoolSetPowerState(_Inout_ BC250_DEVICE* Device, ULONG DeviceUid, DEVICE_POWER_STATE State)
 {
+    // Stage 2: the table's own state lives on the engines; they stay up (the chip keeps its power on this console,
+    // nothing here would bring them back). Said, so that a later fault can be laid next to it.
+    if (Device->FullWddm) {
+        GuardLog("liverpool: full table: power state %d for 0x%X, engines kept", (int)State, DeviceUid);
+        return STATUS_SUCCESS;
+    }
     if (DeviceUid == DISPLAY_ADAPTER_HW_ID && State != PowerDeviceD0 && KeGetCurrentIrql() == PASSIVE_LEVEL)
         LiverpoolStageStop(Device);
     return STATUS_SUCCESS;

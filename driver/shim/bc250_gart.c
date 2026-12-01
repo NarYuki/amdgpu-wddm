@@ -43,6 +43,11 @@ u64 bc250_gart_pte_flags(struct amdgpu_device *adev)
 
 	(void)adev;
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+	/* Liverpool (gmc_v7_0): amdgpu_ttm_tt_pte_flags for a cached TT page is VALID | SYSTEM | SNOOPED | READABLE |
+	 * WRITEABLE; this GMC has no MTYPE field (bits 48 and up are not part of its entry). */
+	return AMDGPU_PTE_VALID | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED | AMDGPU_PTE_READABLE | AMDGPU_PTE_WRITEABLE;
+#endif
 	/* amdgpu_ttm_tt_pde_flags() for TTM_PL_TT, cached */
 	flags = AMDGPU_PTE_VALID | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED;
 
@@ -60,6 +65,9 @@ u64 bc250_gart_pte_flags(struct amdgpu_device *adev)
  * whole of it: mask the address to the field it fits in, or in the flags. */
 u64 bc250_gart_pte(u64 addr, u64 flags)
 {
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+	return (addr & 0x000000FFFFFFF000ULL) | flags;	/* gmc_v7_0: a 40 bit physical address */
+#endif
 	return (addr & AMDGPU_PTE_ADDR_MASK) | flags;
 }
 

@@ -1971,6 +1971,9 @@ NTSTATUS DcnStop(_Inout_ BC250_DEVICE* Device)
     NTSTATUS status, shape;
     LONG changed=InterlockedCompareExchange(&Device->RuntimeDisplayChanged,0,0);
     ULONG hubp=0;
+    // Liverpool (liverpool.h): the firmware's scan-out was never touched, so there is nothing to restore, and no
+    // register of the display engine is written (stage 2 of the full table, wddm.c WddmStop).
+    if (Device->Liverpool) return STATUS_SUCCESS;
     // The hardware pointer first: the next owner of the firmware surface reads no cursor of ours (dcn_cursor.c).
     DcnCursorStop(Device);
     DcnUnmapScanout(Device);

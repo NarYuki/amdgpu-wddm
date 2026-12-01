@@ -1,0 +1,175 @@
+// PlayStation 4 "Liverpool", stage 2: what upstream's full WDDM table asks of the chip, on GCN2.
+//
+// The full table (wddm.c, vidmm.c, the paging builders of gfx.c) stays upstream's. Where it reaches the chip, a
+// Liverpool device is sent here instead:
+//   - gart.c GartCaptureAperture: the OS aperture inside the GART that stage 1 (level 2) built for VMID 0.
+//   - startup.c GpuStartupInitialize: no PSP, no SMU, no GFX10 sequence. The engines are already up (stage 1
+//     levels 1 to 7 ran in LiverpoolStartDevice); this sets up the paging node on SDMA0 and hands gfx.c what its
+//     paging builders need (GfxLiverpoolStart).
+//   - gfx.c GfxSubmitPaging: the finished stream of one paging job into the SDMA0 ring (LiverpoolPagingRing).
+// The packets themselves are CIK packets because a Liverpool image compiles the shim's emitters that way
+// (driver/shim/include/lvp_cik_sdma.h).
+//
+// Liverpool's SDMA does not run a WRITE packet from its ring (stage 1 level 7: it does from an indirect buffer, as
+// Linux's cik_sdma_vm_write_pte is only ever used). So the ring takes every packet of a job but its WRITEs, and
+// each WRITE goes into an indirect buffer of its own, called from the ring at the place the WRITE had. Order is kept:
+// an IB runs to its end before the ring's next packet.
+//
+// No register outside SDMA0 is written here; the GART's TLB is invalidated by the streams themselves
+// (SRBM_WRITE of VM_INVALIDATE_REQUEST, as cik_sdma_ring_emit_vm_flush does).
+#include "bc250kmd.h"
+#include "liverpool_hw.h"
+#include "lvp_cik_sdma.h"
+
+#define LVP_PAGING_IB_BYTES     0x80000u        // a 64 KiB job of 6-dword WRITEs padded to 8 dwords each, twice over
+#define LVP_PAGING_STAGING      0x120000u       // in the owned VRAM: past the GART table, the default page, level 6
+#define LVP_PAGING_MAX_DWORDS   0x4000u         // PAGING_PRIVATE_DMA_BYTES: the largest stream of one job
+#define LVP_SDMA_CNTL_TRAP_ENABLE 0x1u          // SDMA0_CNTL__TRAP_ENABLE_MASK (oss_2_0_sh_mask.h)
+#define LVP_PAGING_SCRATCH_DWORDS 0x10000u      // one job's ring words before they are copied into the ring
+
+static LVP_HW* Hw(_In_ const BC250_DEVICE* Device)
+{
+    return (LVP_HW*)Device->LiverpoolHw;
+}
+
+NTSTATUS LiverpoolGartCaptureAperture(_In_ BC250_DEVICE* Device, _Out_ PAGING_APERTURE* Aperture)
+{
+    LVP_HW* hw = Hw(Device);
+
+    RtlZeroMemory(Aperture, sizeof(*Aperture));
+    if (hw == NULL || !hw->GartEnabled || hw->GartTableMc == 0) return STATUS_DEVICE_NOT_READY;
+    // The driver's own GART pages (rings, interrupt ring, write-back) are bump-allocated from page 0 and must stay
+    // below the paging window, which paging_window.h puts at PAGING_DRIVER_GTT_LIMIT, the aperture after it.
+    if ((ULONGLONG)hw->GartNextPage * LVP_GPU_PAGE_SIZE > PAGING_DRIVER_GTT_LIMIT) return STATUS_CONFLICTING_ADDRESSES;
+    if (!PagingApertureInit(0, LVP_GART_BYTES, hw->GartTableMc, LVP_GART_TABLE_BYTES, Device->WddmApertureRequest,
+                            Aperture))
+        return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = Hw(Device);
+    LIVERPOOL_PAGING_SETUP setup;
+    ULONGLONG stagingMc;
+    NTSTATUS status;
+
+    if (hw == NULL || hw->Reached < 5 || !hw->SdmaRunning || !hw->IhEnabled) {
+        GuardLog("liverpool: wddm: GPU startup refused, stage 1 reached level %lu", hw != NULL ? hw->Reached : 0ul);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    status = LvpMemAllocate(&hw->PagingFence, LVP_GPU_PAGE_SIZE);
+    if (NT_SUCCESS(status)) status = LvpGartMap(hw, &hw->PagingFence);
+    if (NT_SUCCESS(status)) status = LvpMemAllocate(&hw->PagingIb, LVP_PAGING_IB_BYTES);
+    if (NT_SUCCESS(status)) status = LvpGartMap(hw, &hw->PagingIb);
+    if (NT_SUCCESS(status)) {
+        hw->PagingScratch = (unsigned int*)ExAllocatePool2(POOL_FLAG_NON_PAGED, LVP_PAGING_SCRATCH_DWORDS * 4, LVP_TAG);
+        if (hw->PagingScratch == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (NT_SUCCESS(status) && (ULONGLONG)hw->GartNextPage * LVP_GPU_PAGE_SIZE > PAGING_DRIVER_GTT_LIMIT)
+        status = STATUS_CONFLICTING_ADDRESSES;
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: wddm: FAIL paging memory 0x%08X", (ULONG)status);
+        LvpWddmRelease(hw);
+        return status;
+    }
+    (void)LvpOwnedVram(hw, LVP_PAGING_STAGING, &stagingMc);
+    RtlZeroMemory(&setup, sizeof(setup));
+    setup.FenceCpu = hw->PagingFence.Va;
+    setup.FenceMc = hw->PagingFence.Gpu;
+    setup.GartStart = 0;
+    setup.GartBytes = LVP_GART_BYTES;
+    setup.GartTableMc = hw->GartTableMc;
+    setup.GartTableBytes = LVP_GART_TABLE_BYTES;
+    setup.StagingMc = stagingMc;
+    setup.RingMaxDwords = LVP_PAGING_MAX_DWORDS;
+    hw->PagingJobs = hw->PagingRefused = hw->PagingWrites = hw->PagingTraps = 0;
+    hw->PagingLargest = 0;
+    status = GfxLiverpoolStart(Device, &setup);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: wddm: FAIL paging node 0x%08X", (ULONG)status);
+        LvpWddmRelease(hw);
+        return status;
+    }
+    hw->PagingStarted = TRUE;
+    // cik_sdma_set_trap_irq_state: the TRAP that ends each job raises IH source 224 on the MSI.
+    LvpWrite(hw, LVP_mmSDMA0_CNTL, LvpRead(hw, LVP_mmSDMA0_CNTL) | LVP_SDMA_CNTL_TRAP_ENABLE);
+    GuardLog("liverpool: wddm: paging node on SDMA0: ring %lu KiB at GART 0x%llX, IB area %lu KiB at 0x%llX, fence 0x%llX, "
+             "SDMA0_CNTL 0x%08X, GART pages used %lu",
+             hw->Sdma[0].Dwords / 256, hw->Sdma[0].Mem.Gpu, LVP_PAGING_IB_BYTES / 1024, hw->PagingIb.Gpu,
+             hw->PagingFence.Gpu, LvpRead(hw, LVP_mmSDMA0_CNTL), hw->GartNextPage);
+    return STATUS_SUCCESS;
+}
+
+void LvpWddmRelease(_Inout_ LVP_HW* Hw)
+{
+    if (Hw->PagingScratch != NULL) ExFreePoolWithTag(Hw->PagingScratch, LVP_TAG);
+    Hw->PagingScratch = NULL;
+    Hw->PagingStarted = FALSE;
+    LvpGartUnmap(Hw, &Hw->PagingIb);
+    LvpMemFree(&Hw->PagingIb);
+    LvpGartUnmap(Hw, &Hw->PagingFence);
+    LvpMemFree(&Hw->PagingFence);
+}
+
+BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) const ULONG* Stream, ULONG Dwords,
+                            ULONGLONG FenceMc, ULONG Seq)
+{
+    LVP_HW* hw = Hw(Device);
+    LVP_RING* ring;
+    unsigned int ringNeed, ibNeed, badAt, n, ibUsed, writes, j, wptr, mask;
+    unsigned int* out;
+
+    if (hw == NULL || !hw->SdmaRunning || hw->PagingIb.Va == NULL || hw->PagingScratch == NULL || Stream == NULL)
+        return FALSE;
+    ring = &hw->Sdma[0];
+    mask = ring->Dwords - 1;
+    // The whole job is checked first: nothing reaches the ring unless all of it can.
+    if (!LvpCikJobPlan((const unsigned int*)Stream, Dwords, &ringNeed, &ibNeed, &badAt)) {
+        if (InterlockedIncrement(&hw->PagingRefused) <= 8)
+            GuardLog("liverpool: wddm: paging job refused at dword %u of %lu: 0x%08X 0x%08X", badAt, Dwords, Stream[badAt],
+                     badAt + 1 < Dwords ? Stream[badAt + 1] : 0);
+        return FALSE;
+    }
+    if ((ULONGLONG)ibNeed * 4 > hw->PagingIb.Bytes || ringNeed + 32 > LVP_PAGING_SCRATCH_DWORDS ||
+        ringNeed + 32 >= LvpRingFree(ring->Wptr, ring->GetRptr(hw, ring), ring->Dwords)) {
+        if (InterlockedIncrement(&hw->PagingRefused) <= 8)
+            GuardLog("liverpool: wddm: paging job of %lu dwords does not fit: ring %u dwords, IB %u dwords", Dwords,
+                     ringNeed, ibNeed);
+        return FALSE;
+    }
+    out = hw->PagingScratch;
+    wptr = ring->Wptr;
+    n = LvpCikJobEmit((const unsigned int*)Stream, Dwords, wptr, out, (unsigned int*)hw->PagingIb.Va, hw->PagingIb.Gpu,
+                      &ibUsed, &writes);
+    n += LvpCikFence(out + n, FenceMc, Seq);
+    n += LvpCikTrap(out + n);
+    while ((wptr + n) & ring->AlignMask) out[n++] = LVP_CIK_SDMA_NOP;
+    for (j = 0; j < n; j++) ring->Data[(wptr + j) & mask] = out[j];
+    ring->Wptr = (wptr + n) & mask;
+    KeMemoryBarrier();          // the IBs and the ring contents before the pointer that makes the engine read them
+    ring->SetWptr(hw, ring);
+    InterlockedIncrement(&hw->PagingJobs);
+    InterlockedExchangeAdd(&hw->PagingWrites, (LONG)writes);
+    if (Dwords > hw->PagingLargest) hw->PagingLargest = Dwords;
+    return TRUE;
+}
+
+// From the interrupt DPC: one line every 30 s while the full table runs, so that a run's log says what the paging
+// node did without anyone having to stop the device. DISPATCH_LEVEL (GuardLog takes a spin lock only).
+void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device)
+{
+    static ULONGLONG last;
+    LVP_HW* hw = Hw(Device);
+    const ULONGLONG now = KeQueryInterruptTime();
+    ULONG fence = 0;
+
+    if (hw == NULL || !hw->PagingStarted) return;
+    if (last != 0 && now - last < 300000000ull) return;
+    last = now;
+    if (hw->PagingFence.Va != NULL) fence = ((volatile ULONG*)hw->PagingFence.Va)[4 * 2];     // BC250_PAGING_FENCE_SLOT 4
+    GuardLog("liverpool: full table: paging jobs %ld (largest %llu dw, %ld WRITE IBs), refused %ld, SDMA traps %ld, fence 0x%X, "
+             "IH eop %ld other %ld, VM fault 0x%08X",
+             hw->PagingJobs, hw->PagingLargest, hw->PagingWrites, hw->PagingRefused, hw->IhSdmaTrap, fence, hw->IhEop,
+             hw->IhOther, LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS));
+}

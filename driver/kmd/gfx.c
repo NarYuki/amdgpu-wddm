@@ -265,6 +265,9 @@ typedef struct _BC250_GFX {
     // after the lock is released, as it did before). A few instructions under the lock, no GuardLog inside it.
     KSPIN_LOCK PagingLogLock;
     BC250_LOG_RATE PagingLogRate;
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    struct _GFX_LIVERPOOL* Liverpool;   // GfxLiverpoolStart: the paging node of a Liverpool device, NULL otherwise
+#endif
 } BC250_GFX;
 
 // DPC-safe CPU lifetime references. Admission and pointer lookup share a device
@@ -4464,6 +4467,9 @@ NTSTATUS GfxPagingBuildNative(BC250_DEVICE* Device, BOOLEAN Fill, ULONGLONG Sour
     NTSTATUS status=STATUS_INVALID_PARAMETER;
     if(!Built)return status;
     RtlZeroMemory(Built,sizeof(*Built));Built->NextToken=Token;
+    // Liverpool: an IB in the paging VMID needs the GPU to walk dxgkrnl's page tables, which GMC v7 cannot (they are
+    // the GFX10 four-level format). NOT_SUPPORTED sends the caller to the captured, physically addressed path.
+    if(Device && Device->Liverpool)return STATUS_NOT_SUPPORTED;
     if(!Device || !Buffer || !DmaBase || ((DmaBase|Offset)&3u) ||
        DmaBase>MAXULONGLONG-Offset ||
        !PagingStreamTokenDecode(Fill,Source,Destination,Total,Token,&progress))return status;
@@ -4986,6 +4992,156 @@ static void GfxLogBoundary(_In_ const GFX_BOUNDARY_NOTE* Note, ULONG Seq)
                  Note->From, Seq, GuardPagingBoundaryMode());
 }
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+// ---- Liverpool: the paging node on the CIK SDMA engine (liverpool_wddm.c) ----------------------------------------
+//
+// A Liverpool device has none of the shim's GFX10 sequence: no adev of a live bring-up, no doorbells, no KIQ. What
+// the paging builders of this file read is all they get: a device structure that carries the SDMA fence page and
+// the GART geometry, a throwaway ring descriptor with the CIK ring geometry, a staging page in VRAM. The packets they
+// emit are the CIK ones (driver/shim/include/lvp_cik_sdma.h, selected at compile time for a Liverpool image). The
+// submission hands the finished stream to liverpool_wddm.c, which writes it into the SDMA0 ring that stage 1 brought
+// up. Nothing here runs on a BC-250 image.
+typedef struct _GFX_LIVERPOOL {
+    struct amdgpu_device Adev;      // zeroed but for sdma.fence_mem, gmc.gart_* and gart.*
+    struct amdgpu_ring Ring;        // never written: funcs and max_dw for the builders' size arithmetic
+    struct amdgpu_bo GartBo;        // gpu_addr: the GART table's MC address
+    ULONG Stream[PAGING_PRIVATE_BUFFER_BYTES / 4];      // one job's words, gathered at DISPATCH_LEVEL
+} GFX_LIVERPOOL;
+
+typedef struct { GFX_LIVERPOOL* Lvp; ULONG Used; } GFX_LIVERPOOL_CURSOR;
+
+static int GfxLiverpoolCopy(void* Context, const PAGING_PRIVATE_SPAN* Span)
+{
+    GFX_LIVERPOOL_CURSOR* cursor = (GFX_LIVERPOOL_CURSOR*)Context;
+    if (Span == NULL || Span->Kind != PAGING_PRIVATE_DIRECT) return 0;
+    if (Span->Dwords > RTL_NUMBER_OF(cursor->Lvp->Stream) - cursor->Used) return 0;
+    RtlCopyMemory(cursor->Lvp->Stream + cursor->Used, Span->Words, (SIZE_T)Span->Dwords * 4u);
+    cursor->Used += Span->Dwords;
+    return 1;
+}
+
+NTSTATUS GfxLiverpoolStart(_Inout_ BC250_DEVICE* Device, _In_ const LIVERPOOL_PAGING_SETUP* Setup)
+{
+    BC250_GFX* gfx;
+    GFX_LIVERPOOL* lvp;
+
+    Device->Gfx = NULL;
+    Device->GfxStopQuiet = TRUE;
+    Device->GfxStopPrepared = FALSE;
+    if (Setup == NULL || Setup->FenceCpu == NULL || Setup->FenceMc == 0 || Setup->StagingMc == 0 ||
+        Setup->GartTableMc == 0 || Setup->GartBytes == 0) return STATUS_INVALID_PARAMETER;
+    gfx = (BC250_GFX*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*gfx), BC250_GFX_TAG);
+    lvp = (GFX_LIVERPOOL*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*lvp), BC250_GFX_TAG);
+    if (gfx == NULL || lvp == NULL) {
+        if (gfx != NULL) ExFreePoolWithTag(gfx, BC250_GFX_TAG);
+        if (lvp != NULL) ExFreePoolWithTag(lvp, BC250_GFX_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    lvp->Adev.sdma.fence_mem.cpu = Setup->FenceCpu;
+    lvp->Adev.sdma.fence_mem.mc = Setup->FenceMc;
+    lvp->Adev.sdma.fence_mem.size = BC250_SDMA_FENCE_SLOTS * 8u;
+    lvp->Adev.gmc.gart_start = Setup->GartStart;
+    lvp->Adev.gmc.gart_size = Setup->GartBytes;
+    lvp->Adev.gmc.gart_end = Setup->GartStart + Setup->GartBytes - 1;
+    lvp->GartBo.adev = &lvp->Adev;
+    lvp->GartBo.gpu_addr = Setup->GartTableMc;
+    lvp->Adev.gart.bo = &lvp->GartBo;
+    lvp->Adev.gart.table_size = Setup->GartTableBytes;
+    lvp->Ring.adev = &lvp->Adev;
+    lvp->Ring.funcs = bc250_sdma_ring_funcs();
+    lvp->Ring.max_dw = Setup->RingMaxDwords;
+
+    gfx->Sequence.Name = "gfx";
+    gfx->Liverpool = lvp;
+    gfx->SetUp = TRUE;                  // GfxPagingSubmitReady's own condition; GfxStop never sees it (GfxLiverpoolStop)
+    gfx->SubmitGate = FALSE;            // node 0 has no ring yet: its non-empty submissions fail as with the gate closed
+    gfx->PagingGate = TRUE;
+    gfx->PagingCpuBootstrap = FALSE;    // page table updates go through the paging node, in order, as on the BC-250
+    gfx->VmidPoolGate = FALSE;
+    gfx->RingVmFlushGate = FALSE;
+    gfx->ComputeGate = gfx->ComputeOffBySetting = FALSE;
+    gfx->VmidMembers = (USHORT)(1u << BC250_VMID_LEGACY);
+    KeInitializeSpinLock(&gfx->VmidLock);
+    KeInitializeSpinLock(&gfx->Sdma0RingLock);
+    KeInitializeSpinLock(&gfx->PagingLogLock);
+    Bc250LogRateReset(&gfx->PagingLogRate);
+    gfx->FencePage = gfx->SdmaFencePage = TRUE;
+    gfx->PagingCopyStaging.mc = Setup->StagingMc;
+    gfx->PagingCopyStaging.size = PAGE_SIZE;
+    gfx->PagingRing = &lvp->Ring;
+    gfx->PagingDevicePtr = &lvp->Adev;
+    gfx->PagingWindowReady = PagingWindowInit(Setup->GartStart, Setup->GartBytes, Setup->GartTableMc,
+                                              Setup->GartTableBytes, &gfx->PagingWindow) != 0;
+    gfx->PagingReady = gfx->PagingWindowReady;
+    if (!gfx->PagingReady) {
+        ExFreePoolWithTag(lvp, BC250_GFX_TAG);
+        ExFreePoolWithTag(gfx, BC250_GFX_TAG);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Device->Gfx = gfx;
+    GfxAccessOpen(Device);
+    GuardLog("gfx: liverpool paging node ready: fence MC 0x%llX, window MC 0x%llX PTE 0x%llX, staging MC 0x%llX, max %lu dw",
+             Setup->FenceMc, gfx->PagingWindow.mc, gfx->PagingWindow.table, Setup->StagingMc, Setup->RingMaxDwords);
+    return STATUS_SUCCESS;
+}
+
+// PASSIVE_LEVEL, after the engines are halted or known idle. Closes the access gate (waits for the users) first.
+void GfxLiverpoolStop(_Inout_ BC250_DEVICE* Device)
+{
+    BC250_GFX* gfx;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Device->GfxPagingLock);
+    GfxAccessClose(Device);
+    gfx = (BC250_GFX*)Device->Gfx;
+    Device->Gfx = NULL;
+    Device->GfxStopPrepared = TRUE;
+    ExReleasePushLockExclusive(&Device->GfxPagingLock);
+    KeLeaveCriticalRegion();
+    if (gfx != NULL) {
+        if (gfx->Liverpool != NULL) ExFreePoolWithTag(gfx->Liverpool, BC250_GFX_TAG);
+        ExFreePoolWithTag(gfx, BC250_GFX_TAG);
+    }
+}
+
+// GfxSubmitPagingAccess's Liverpool half, with the in-flight claim already taken: gather the job's words, write them
+// into the SDMA0 ring with the fence and trap behind them (liverpool_wddm.c), DISPATCH_LEVEL.
+static NTSTATUS GfxLiverpoolSubmitPaging(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_GFX* gfx, const void* PrivateData,
+    ULONG PrivateBytes, ULONGLONG Start, ULONG ByteCount, BOOLEAN VirtualAddress, ULONG Dwords, _Out_ ULONG* Seq)
+{
+    GFX_LIVERPOOL_CURSOR cursor;
+    KIRQL irql;
+    ULONG seq;
+    u64 fenceAddr = bc250_sdma_fence_addr(gfx->PagingDevicePtr, BC250_PAGING_FENCE_SLOT);
+    BOOLEAN sent;
+
+    *Seq = 0;
+    cursor.Lvp = gfx->Liverpool;
+    cursor.Used = 0;
+    if (fenceAddr == 0 || Dwords > RTL_NUMBER_OF(cursor.Lvp->Stream)) {
+        InterlockedExchange(&gfx->PagingSubmitInFlight, 0);
+        return STATUS_INVALID_PARAMETER;
+    }
+    seq = (ULONG)InterlockedIncrement(&gfx->FenceSeq);
+    if (seq == 0) seq = (ULONG)InterlockedIncrement(&gfx->FenceSeq);
+    KeAcquireSpinLock(&gfx->Sdma0RingLock, &irql);
+    *(volatile u32*)((char*)gfx->PagingDevicePtr->sdma.fence_mem.cpu + BC250_PAGING_MARKER_SLOT * 8u) = 0;
+    KeMemoryBarrier();
+    sent = PagingPrivateVisitMixed(PrivateData, PrivateBytes, Start, ByteCount, VirtualAddress, GfxLiverpoolCopy, &cursor) &&
+           LiverpoolPagingRing(Device, cursor.Lvp->Stream, cursor.Used, fenceAddr, seq);
+    if (sent) gfx->PagingSubmitSeq = seq;
+    KeReleaseSpinLock(&gfx->Sdma0RingLock, irql);
+    if (!sent) {
+        InterlockedExchange(&gfx->PagingSubmitInFlight, 0);
+        GuardLog("gfx: liverpool paging submit of %lu dwords at 0x%llX refused", Dwords, Start);
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Seq = seq;
+    GfxLogPagingSubmit(gfx, cursor.Used, Start, seq);
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS GfxSubmitPagingAccess(_Inout_ BC250_DEVICE* Device, const void* PrivateData, ULONG PrivateBytes,
                           ULONGLONG Start, ULONG ByteCount, BOOLEAN VirtualAddress, _Out_ ULONG* Seq)
 {
@@ -5010,6 +5166,10 @@ static NTSTATUS GfxSubmitPagingAccess(_Inout_ BC250_DEVICE* Device, const void* 
         return STATUS_INVALID_PARAMETER;
 
     if (InterlockedCompareExchange(&gfx->PagingSubmitInFlight, 1, 0) != 0) return STATUS_DEVICE_BUSY;
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    if (gfx->Liverpool != NULL)
+        return GfxLiverpoolSubmitPaging(Device, gfx, PrivateData, PrivateBytes, Start, ByteCount, VirtualAddress, dwords, Seq);
+#endif
 
     ring = gfx->PagingRing;
     fenceAddr = bc250_sdma_fence_addr(gfx->PagingDevicePtr, BC250_PAGING_FENCE_SLOT);

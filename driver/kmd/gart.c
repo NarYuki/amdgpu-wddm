@@ -452,6 +452,7 @@ NTSTATUS GartCaptureAperture(BC250_DEVICE* Device, PAGING_APERTURE* Aperture)
     if (!Aperture) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(Aperture,sizeof(*Aperture));
     if (!Device) return STATUS_INVALID_PARAMETER;
+    if (Device->Liverpool) return LiverpoolGartCaptureAperture(Device,Aperture);     // liverpool_wddm.c
     ExAcquireFastMutex(&Device->GartLock);
     status=GartDevice(Device,&adev,&enabled);
     if (NT_SUCCESS(status)) {

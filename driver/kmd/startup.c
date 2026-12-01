@@ -23,6 +23,7 @@ NTSTATUS GpuStartupInitialize(BC250_DEVICE* Device, BC250_START_REPORT* Report)
     GuardStartSubStep(L"startup-preconditions");
     if (!Report) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(Report,sizeof(*Report));
+    if (Device && Device->Liverpool) return LiverpoolGpuStartup(Device);           // liverpool_wddm.c
     if (!Device) { status=STATUS_INVALID_PARAMETER; goto Done; }
     if (KeGetCurrentIrql()!=PASSIVE_LEVEL || Device->Started || Device->Wddm) {
         status=STATUS_INVALID_DEVICE_STATE;

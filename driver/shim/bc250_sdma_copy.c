@@ -21,13 +21,21 @@
  * comment and third_party/linux-amdgpu/PROVENANCE.md for where it comes from. No opcode, field
  * shift or mask below is typed - every one is one of this header's names. */
 #include "navi10_sdma_pkt_open.h"
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+#include "lvp_cik_sdma.h"                 /* a Liverpool image emits the CIK form of both packets */
+#endif
 
 /* sdma_v5_0_buffer_funcs (reference/sdma_v5_0.c:2057-2065): 0x400000 for both copy and fill. Not
  * arbitrary: it is the width of SDMA_PKT_COPY_LINEAR_COUNT's and SDMA_PKT_CONSTANT_FILL_COUNT's
  * 22-bit count field (both hold byte_count - 1), and the host test checks that against the header's
  * own mask rather than this file repeating the number a third time. */
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+#define BC250_SDMA_COPY_MAX_BYTES	LVP_CIK_SDMA_COPY_MAX_BYTES
+#define BC250_SDMA_FILL_MAX_BYTES	(LVP_CIK_SDMA_COPY_MAX_BYTES & ~3u)	/* a dword fill */
+#else
 #define BC250_SDMA_COPY_MAX_BYTES	0x400000u
 #define BC250_SDMA_FILL_MAX_BYTES	0x400000u
+#endif
 
 /* amdgpu_ttm.c: amdgpu_copy_buffer()'s `DIV_ROUND_UP(byte_count, max_bytes)` and
  * amdgpu_ttm_fill_mem()'s `DIV_ROUND_UP_ULL`, the same expression either way at these widths. */
@@ -70,6 +78,13 @@ int bc250_sdma_emit_copy_linear(struct amdgpu_ring *ring, u64 src_mc, u64 dst_mc
 	while (remaining != 0) {
 		u32 chunk = (remaining < BC250_SDMA_COPY_MAX_BYTES) ? remaining : BC250_SDMA_COPY_MAX_BYTES;
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+		{
+			u32 packet[7];
+			unsigned int i, n = LvpCikCopy(packet, src_mc, dst_mc, chunk);
+			for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+		}
+#else
 		amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
 					SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR));
 		amdgpu_ring_write(ring, chunk - 1u);
@@ -78,6 +93,7 @@ int bc250_sdma_emit_copy_linear(struct amdgpu_ring *ring, u64 src_mc, u64 dst_mc
 		amdgpu_ring_write(ring, upper_32_bits(src_mc));
 		amdgpu_ring_write(ring, lower_32_bits(dst_mc));
 		amdgpu_ring_write(ring, upper_32_bits(dst_mc));
+#endif
 
 		src_mc += chunk;
 		dst_mc += chunk;
@@ -102,15 +118,30 @@ int bc250_sdma_emit_fill(struct amdgpu_ring *ring, u64 dst_mc, u32 value, unsign
 	if (bytes == 0)
 		return BC250_EINVAL;
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+	if (((dst_mc | bytes) & 3u) != 0)
+		return BC250_EINVAL;		/* the dword fill Liverpool needs: whole dwords only */
+#endif
 	remaining = bytes;
 	while (remaining != 0) {
 		u32 chunk = (remaining < BC250_SDMA_FILL_MAX_BYTES) ? remaining : BC250_SDMA_FILL_MAX_BYTES;
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+		{
+			u32 packet[5];
+			unsigned int i, n;
+			if ((chunk & 3u) != 0 || (dst_mc & 3u) != 0)
+				return BC250_EINVAL;	/* the dword fill Liverpool needs */
+			n = LvpCikFill(packet, dst_mc, value, chunk);
+			for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+		}
+#else
 		amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_CONST_FILL));
 		amdgpu_ring_write(ring, lower_32_bits(dst_mc));
 		amdgpu_ring_write(ring, upper_32_bits(dst_mc));
 		amdgpu_ring_write(ring, value);
 		amdgpu_ring_write(ring, chunk - 1u);
+#endif
 
 		dst_mc += chunk;
 		remaining -= chunk;

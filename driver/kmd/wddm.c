@@ -10243,6 +10243,9 @@ static void WddmPresentBlit(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXGKARG_
 #endif
     if (passive) DcnScanoutUnlock(Context->Device);
     if (owned) ConnectorOperationRelease(Context->Device);
+    // Liverpool (liverpool.h): a present that reached the firmware scan-out confirms the start, as display.c's does
+    // on the display-only table (the boot-loop guard and the stage crash record).
+    if (passive && Context->Device->Liverpool) LiverpoolPresented(Context->Device);
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
     Bd289BlitDepart();
 #endif

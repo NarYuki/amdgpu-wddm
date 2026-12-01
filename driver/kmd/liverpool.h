@@ -52,3 +52,28 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device);                   // pnp.c, the DP
 HANDLE PspFirmwareDirectory(void);
 // display.c: after a present reached the framebuffer; confirms the start for the boot-loop guard. PASSIVE_LEVEL.
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device);
+
+// ---- stage 2: the full WDDM table (liverpool_wddm.c) -----------------------------------------------------------
+//
+// TRUE when DriverEntry took the full table for this load (LiverpoolEntryFullTable). Any IRQL.
+BOOLEAN LiverpoolFullTable(void);
+// What gfx.c's paging builders need of a Liverpool device (GfxLiverpoolStart): the SDMA fence page, the GART
+// geometry of VMID 0 and a VRAM staging page, all as stage 1 set them up.
+typedef struct _LIVERPOOL_PAGING_SETUP {
+    PVOID FenceCpu;                 // BC250_SDMA_FENCE_SLOTS slots of 8 bytes, snooped system memory
+    ULONGLONG FenceMc;              // its address in VMID 0 (the GART)
+    ULONGLONG GartStart, GartBytes; // the GART's range in VMID 0
+    ULONGLONG GartTableMc, GartTableBytes;
+    ULONGLONG StagingMc;            // one page of VRAM no allocation of Windows' uses
+    ULONG RingMaxDwords;            // the largest stream one submission may hold
+} LIVERPOOL_PAGING_SETUP;
+NTSTATUS GfxLiverpoolStart(_Inout_ BC250_DEVICE* Device, _In_ const LIVERPOOL_PAGING_SETUP* Setup);   // gfx.c
+void GfxLiverpoolStop(_Inout_ BC250_DEVICE* Device);                                                  // gfx.c
+// gart.c GartCaptureAperture and startup.c GpuStartupInitialize on a Liverpool device.
+NTSTATUS LiverpoolGartCaptureAperture(_In_ BC250_DEVICE* Device, _Out_ PAGING_APERTURE* Aperture);
+NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device);
+// gfx.c, DISPATCH_LEVEL under the paging ring lock: one paging job (CIK SDMA packets) into the SDMA0 ring, then a
+// fence of Seq at FenceMc and a trap. FALSE: nothing was written.
+BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) const ULONG* Stream, ULONG Dwords,
+                            ULONGLONG FenceMc, ULONG Seq);
+void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device);     // liverpool_wddm.c, from the interrupt DPC

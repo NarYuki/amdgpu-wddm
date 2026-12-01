@@ -9,6 +9,9 @@
  * 7d0a66e4bb9081d75c82ec4957c50034cb0ea449) or in nbio_v2_3.c at the same tag.
  */
 #include "bc250_sdma.h"
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+#include "lvp_cik_sdma.h"                 /* a Liverpool image: the CIK fence, trap and ring geometry */
+#endif
 /* The BC250_E* return codes are split across the two earlier headers - BC250_EINVAL and
  * BC250_ETIME in bc250_gmc.h from M4, BC250_ENOMEM and BC250_EIO in bc250_gfx.h - so both are
  * included here rather than a third copy being made. */
@@ -67,9 +70,15 @@
 #define BC250_SDMA_WB_SLOT_BYTES	8u
 #define BC250_SDMA_WB_BYTES		(AMDGPU_MAX_SDMA_INSTANCES * 2u * BC250_SDMA_WB_SLOT_BYTES)
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+static const struct amdgpu_ring_funcs bc250_ring_funcs_sdma = {
+	AMDGPU_RING_TYPE_SDMA, LVP_CIK_SDMA_ALIGN_MASK, LVP_CIK_SDMA_NOP
+};
+#else
 static const struct amdgpu_ring_funcs bc250_ring_funcs_sdma = {
 	AMDGPU_RING_TYPE_SDMA, BC250_SDMA_ALIGN_MASK, BC250_SDMA_NOP
 };
+#endif
 
 /* [shim] the one copy of bc250_ring_funcs_sdma, handed out rather than duplicated: ADR 0008 stage D
  * (driver/shim/bc250_sdma_paging.c) needs the same align_mask/nop a real SDMA0 ring uses to size its
@@ -1168,6 +1177,24 @@ int bc250_sdma_emit_fence(struct amdgpu_ring *ring, u64 addr, u64 seq, unsigned 
 	if (write64bit && (((addr + 4u) & 0x3u) != 0))
 		return BC250_EINVAL;
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+	/* cik_sdma_ring_emit_fence. The trap is one dword on CIK; a nop after it keeps the two dwords that
+	 * bc250_sdma_fence_size() counts for it, so that every size computed from it holds on both chips. */
+	{
+		u32 packet[4];
+		unsigned int i, n = LvpCikFence(packet, addr, lower_32_bits(seq));
+		for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+		if (write64bit) {
+			n = LvpCikFence(packet, addr + 4u, upper_32_bits(seq));
+			for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+		}
+		if (flags & AMDGPU_FENCE_FLAG_INT) {
+			(void)LvpCikTrap(packet);
+			amdgpu_ring_write(ring, packet[0]);
+			amdgpu_ring_write(ring, LVP_CIK_SDMA_NOP);
+		}
+	}
+#else
 	/* write the fence */
 	amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_FENCE) |
 				SDMA_PKT_FENCE_HEADER_MTYPE(0x3)); /* Ucached(UC) */
@@ -1191,6 +1218,7 @@ int bc250_sdma_emit_fence(struct amdgpu_ring *ring, u64 addr, u64 seq, unsigned 
 		amdgpu_ring_write(ring, SDMA_PKT_TRAP_INT_CONTEXT_INT_CONTEXT(0));
 	}
 
+#endif
 	return 0;
 }
 

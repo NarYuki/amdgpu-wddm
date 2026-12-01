@@ -8,6 +8,12 @@
 #include "bc250_sdma_paging.h"
 #include "bc250_sdma.h"
 #include "navi10_sdma_pkt_open.h"
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+#include "lvp_cik_sdma.h"                 /* a Liverpool image: the CIK form of every packet below */
+#define BC250_PAGING_CIK 1
+#else
+#define BC250_PAGING_CIK 0
+#endif
 
 /* A mask covering [0, n) with the fewest extra bits: the smallest (power of two - 1) that is >= n - 1.
  * amdgpu_ring_write()'s "index & buf_mask" needs this to behave as a wrap boundary; since every call
@@ -128,12 +134,19 @@ int bc250_sdma_paging_fill(struct amdgpu_device *adev, u32 *buffer, unsigned int
  * The eventual caller must order mapping, TLB invalidation, copy, unmap and fence. */
 static void PagingWritePtes(struct amdgpu_ring *ring, u64 table_mc, const u64 *ptes, unsigned int count)
 {
+#if BC250_PAGING_CIK
+    unsigned int i;
+    u32 header[4];
+    (void)LvpCikWriteHeader(header, table_mc, count * 2u);
+    for (i = 0; i < 4; i++) amdgpu_ring_write(ring, header[i]);
+#else
     unsigned int i;
     amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_WRITE) |
                            SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_WRITE_LINEAR));
     amdgpu_ring_write(ring, lower_32_bits(table_mc));
     amdgpu_ring_write(ring, upper_32_bits(table_mc));
     amdgpu_ring_write(ring, count * 2u - 1u);
+#endif
     for (i = 0; i < count; ++i) {
         u64 value = ptes != NULL ? ptes[i] : 0;
         amdgpu_ring_write(ring, lower_32_bits(value));
@@ -178,14 +191,27 @@ int bc250_sdma_paging_write_ptes(struct amdgpu_device *adev, u32 *buffer,
  * firmware engines2/3 and CPU17. Future ring flushes must use other engines. */
 static void PagingWriteRegister(struct amdgpu_ring *ring, u32 reg, u32 value)
 {
+#if BC250_PAGING_CIK
+	u32 packet[3];
+	unsigned int i, n = LvpCikSrbmWrite(packet, reg, value);
+	for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+#else
 	amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_SRBM_WRITE) |
 	                         SDMA_PKT_SRBM_WRITE_HEADER_BYTE_EN(0xfu));
 	amdgpu_ring_write(ring, reg);
 	amdgpu_ring_write(ring, value);
+#endif
 }
 
 static void PagingWaitRegister(struct amdgpu_ring *ring, u32 reg, u32 value, u32 mask)
 {
+#if BC250_PAGING_CIK
+	u32 packet[6];
+	unsigned int i, n;
+	if (reg == LVP_CIK_mmVM_INVALIDATE_REQUEST) value = mask = 0;	/* cik_sdma_ring_emit_vm_flush's wait */
+	n = LvpCikPoll(packet, 0, reg, value, mask, 10);
+	for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+#else
 	amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_POLL_REGMEM) |
 	                         SDMA_PKT_POLL_REGMEM_HEADER_HDP_FLUSH(0) |
 	                         SDMA_PKT_POLL_REGMEM_HEADER_FUNC(3));
@@ -195,13 +221,36 @@ static void PagingWaitRegister(struct amdgpu_ring *ring, u32 reg, u32 value, u32
 	amdgpu_ring_write(ring, mask);
 	amdgpu_ring_write(ring, SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff) |
 	                         SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(10));
+#endif
+}
+
+/* The invalidation engine a stream writes: GFXHUB engine 0 on SDMA 5.0. On Liverpool (gmc_v7_0, cik_sdma) there is
+ * one register, VM_INVALIDATE_REQUEST with a bit per VMID, and the wait after it is cik_sdma_ring_emit_vm_flush's
+ * poll of that register with reference 0 and mask 0 (PagingWaitRegister makes every wait on it that one). */
+static int PagingHub(struct amdgpu_device *adev, unsigned int vmid, u32 *req, u32 *ack, u32 *value)
+{
+#if BC250_PAGING_CIK
+	(void)adev;
+	*req = *ack = LVP_CIK_mmVM_INVALIDATE_REQUEST;
+	*value = 1u << vmid;
+	return 1;
+#else
+	const struct amdgpu_vmhub *hub = &adev->vmhub[AMDGPU_GFXHUB(0)];
+	if (hub->vmhub_funcs == NULL || hub->vmhub_funcs->get_invalidate_req == NULL)
+		return 0;
+	*req = hub->vm_inv_eng0_req;
+	*ack = hub->vm_inv_eng0_ack;
+	if (*req > SDMA_PKT_SRBM_WRITE_ADDR_addr_mask || *ack > (~0u >> 2))
+		return 0;
+	*value = hub->vmhub_funcs->get_invalidate_req(vmid, 0);
+	return 1;
+#endif
 }
 
 int bc250_sdma_paging_invalidate_vmid(struct amdgpu_device *adev, u32 *buffer,
                                      unsigned int buffer_dwords, unsigned int vmid, unsigned int *dwords_written)
 {
 	struct amdgpu_ring ring;
-	const struct amdgpu_vmhub *hub;
 	u32 req, ack, value;
 	const unsigned int ndw = 3u + 6u + 6u;
 
@@ -210,16 +259,10 @@ int bc250_sdma_paging_invalidate_vmid(struct amdgpu_device *adev, u32 *buffer,
 	*dwords_written = 0;
 	if (adev == NULL || buffer == NULL || vmid >= 16)
 		return BC250_SDMA_PAGING_EINVAL;
-	hub = &adev->vmhub[AMDGPU_GFXHUB(0)];
-	if (hub->vmhub_funcs == NULL || hub->vmhub_funcs->get_invalidate_req == NULL)
-		return BC250_SDMA_PAGING_EINVAL;
 	/* Engine0 offsets come from the initialized imported GFXHUB table. No
 	 * CPU MMIO here, and no acknowledge/semaphore reads during construction. */
-	req = hub->vm_inv_eng0_req;
-	ack = hub->vm_inv_eng0_ack;
-	if (req > SDMA_PKT_SRBM_WRITE_ADDR_addr_mask || ack > (~0u >> 2))
+	if (!PagingHub(adev, vmid, &req, &ack, &value))
 		return BC250_SDMA_PAGING_EINVAL;
-	value = hub->vmhub_funcs->get_invalidate_req(vmid, 0);
 	PagingRingInit(&ring, adev, buffer, buffer_dwords);
 	if (PagingReserve(&ring, ndw) != 0) {
 		*dwords_written = PagingAligned(ndw);
@@ -246,6 +289,13 @@ int bc250_sdma_paging_invalidate_gart(struct amdgpu_device *adev, u32 *buffer,
 static void PagingPipelineSync(struct amdgpu_ring *ring, u64 scratch_mc, u32 sequence)
 {
 	(void)bc250_sdma_emit_fence(ring, scratch_mc, sequence, 0);
+#if BC250_PAGING_CIK
+	{
+		u32 packet[6];
+		unsigned int i, n = LvpCikPoll(packet, 1, scratch_mc, sequence, 0xffffffffu, 4);
+		for (i = 0; i < n; i++) amdgpu_ring_write(ring, packet[i]);
+	}
+#else
 	amdgpu_ring_write(ring, SDMA_PKT_HEADER_OP(SDMA_OP_POLL_REGMEM) |
 	                         SDMA_PKT_POLL_REGMEM_HEADER_HDP_FLUSH(0) |
 	                         SDMA_PKT_POLL_REGMEM_HEADER_FUNC(3) |
@@ -256,6 +306,7 @@ static void PagingPipelineSync(struct amdgpu_ring *ring, u64 scratch_mc, u32 seq
 	amdgpu_ring_write(ring, 0xffffffffu);
 	amdgpu_ring_write(ring, SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff) |
 	                         SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(4));
+#endif
 }
 
 /* A queued page-table update must finish its memory writes before a later
@@ -311,7 +362,6 @@ int bc250_sdma_paging_set_aperture(struct amdgpu_device *adev, u32 *buffer,
                                   unsigned int *dwords_written)
 {
     struct amdgpu_ring ring;
-    const struct amdgpu_vmhub *hub;
     unsigned int ndw;
     u32 req,ack,value;
     const u64 limit=0x1000000000000ull;
@@ -323,11 +373,7 @@ int bc250_sdma_paging_set_aperture(struct amdgpu_device *adev, u32 *buffer,
         !scratch_mc || (scratch_mc&3u) || scratch_mc>limit-4u || !sequence ||
         PagingRangesOverlap(table_mc,count*8u,scratch_mc,4))
         return BC250_SDMA_PAGING_EINVAL;
-    hub=&adev->vmhub[AMDGPU_GFXHUB(0)];
-    if (!hub->vmhub_funcs || !hub->vmhub_funcs->get_invalidate_req)
-        return BC250_SDMA_PAGING_EINVAL;
-    req=hub->vm_inv_eng0_req;ack=hub->vm_inv_eng0_ack;
-    if (req>SDMA_PKT_SRBM_WRITE_ADDR_addr_mask || ack>(~0u>>2))
+    if (!PagingHub(adev,0,&req,&ack,&value))
         return BC250_SDMA_PAGING_EINVAL;
     ndw=29u+2u*count;
     PagingRingInit(&ring,adev,buffer,buffer_dwords);
@@ -335,7 +381,6 @@ int bc250_sdma_paging_set_aperture(struct amdgpu_device *adev, u32 *buffer,
         *dwords_written=PagingAligned(ndw);
         return BC250_SDMA_PAGING_INSUFFICIENT;
     }
-    value=hub->vmhub_funcs->get_invalidate_req(0,0);
     PagingWritePtes(&ring,table_mc,ptes,count);
     PagingPipelineSync(&ring,scratch_mc,sequence);
     PagingInvalidate(&ring,req,ack,value);
@@ -349,7 +394,6 @@ int bc250_sdma_paging_mapped_transfer(struct amdgpu_device *adev, u32 *buffer,
                                  unsigned int *dwords_written)
 {
 	struct amdgpu_ring ring;
-	const struct amdgpu_vmhub *hub;
 	unsigned int ndw;
 	u32 req, ack, value;
 
@@ -371,11 +415,7 @@ int bc250_sdma_paging_mapped_transfer(struct amdgpu_device *adev, u32 *buffer,
         PagingRangesOverlap(map->staging_mc,4096,map->scratch_mc,4) ||
         PagingRangesOverlap(map->staging_mc,4096,map->table_mc,map->page_count*8)))
         return BC250_SDMA_PAGING_EINVAL;
-	hub = &adev->vmhub[AMDGPU_GFXHUB(0)];
-	if (hub->vmhub_funcs == NULL || hub->vmhub_funcs->get_invalidate_req == NULL)
-		return BC250_SDMA_PAGING_EINVAL;
-	req = hub->vm_inv_eng0_req; ack = hub->vm_inv_eng0_ack;
-	if (req > SDMA_PKT_SRBM_WRITE_ADDR_addr_mask || ack > (~0u >> 2))
+	if (!PagingHub(adev, 0, &req, &ack, &value))
 		return BC250_SDMA_PAGING_EINVAL;
 	/* Two PTE writes, three fence/polls, two invalidations and one copy.
 	 * Reserve the WHOLE transaction before touching the caller's buffer. */
@@ -386,7 +426,6 @@ int bc250_sdma_paging_mapped_transfer(struct amdgpu_device *adev, u32 *buffer,
 		*dwords_written = PagingAligned(ndw);
 		return BC250_SDMA_PAGING_INSUFFICIENT;
 	}
-	value = hub->vmhub_funcs->get_invalidate_req(0, 0);
 	PagingWritePtes(&ring, map->table_mc, map->ptes, map->page_count);
 	PagingPipelineSync(&ring, map->scratch_mc, map->first_sequence);
 	PagingInvalidate(&ring, req, ack, value);
