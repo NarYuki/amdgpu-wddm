@@ -69,6 +69,7 @@
 #define LVP_mmSRBM_GFX_CNTL                             0x0391
 #define LVP_mmSRBM_STATUS2                              0x0393
 #define LVP_mmSRBM_STATUS                               0x0394
+#define LVP_mmSRBM_SOFT_RESET                           0x0398
 #define LVP_mmIH_RB_CNTL                                0x0F80
 #define LVP_mmIH_RB_BASE                                0x0F81
 #define LVP_mmIH_RB_RPTR                                0x0F82
@@ -82,6 +83,9 @@
 
 #define LVP_SRBM_STATUS_MC_BUSY_MASK                    0x00001B00u     // VMC, MCB, MCC, MCD
 #define LVP_SRBM_GFX_CNTL_VMID_SHIFT                    4
+#define LVP_SRBM_SOFT_RESET_DC                          0x00000020u     // the display controller: never set
+#define LVP_SRBM_SOFT_RESET_SDMA1                       0x00000040u
+#define LVP_SRBM_SOFT_RESET_SDMA                        0x00100000u
 #define LVP_IH_RB_CNTL_ENABLE                           0x00000001u
 #define LVP_IH_RB_CNTL_WPTR_WRITEBACK_ENABLE            0x00000100u
 #define LVP_IH_RB_CNTL_WPTR_OVERFLOW_ENABLE             0x00010000u

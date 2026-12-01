@@ -41,6 +41,26 @@ static void SdmaHalt(_In_ LVP_HW* Hw)                          // cik_sdma_enabl
     }
 }
 
+// cik_sdma_soft_reset: SRBM_SOFT_RESET with the two SDMA bits and no other. Measured on the console: an SDMA1 that
+// ran once in this boot and was halted does not fetch its ring again after a second microcode load (ring test
+// times out, status not idle); the firmware's loader pulses these same two bits before the operating system starts,
+// which is the state in which the first start works. The register also holds the display controller's reset bit:
+// it is never set here, and a register that reads back with it set is left alone.
+static BOOLEAN SdmaSoftReset(_In_ LVP_HW* Hw)
+{
+    const ULONG bits = LVP_SRBM_SOFT_RESET_SDMA | LVP_SRBM_SOFT_RESET_SDMA1;
+    const ULONG before = LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+
+    if (before & LVP_SRBM_SOFT_RESET_DC) return FALSE;
+    LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, before | bits);
+    (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    KeStallExecutionProcessor(50);
+    LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, before & ~bits);
+    (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    KeStallExecutionProcessor(50);
+    return TRUE;
+}
+
 NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw)
 {
     static const ULONG rptrSlot[2] = { LVP_WB_SDMA0_RPTR, LVP_WB_SDMA1_RPTR };
@@ -63,6 +83,8 @@ NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw)
 
     // cik_sdma_load_microcode: both engines halted, then each microcode RAM.
     Hw->SdmaTouched = TRUE;
+    SdmaHalt(Hw);
+    if (!SdmaSoftReset(Hw)) GuardLog("liverpool: sdma: note, SRBM_SOFT_RESET holds the display bit; no SDMA reset");
     SdmaHalt(Hw);
     for (i = 0; i < 2; i++) {
         offset = i ? LVP_SDMA1_REGISTER_OFFSET : 0;
