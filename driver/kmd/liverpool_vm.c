@@ -78,6 +78,17 @@ NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
     cntl &= ~LVP_VM_CONTEXT_PAGE_TABLE_BLOCK_SIZE_MASK;     // block size 9
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL, cntl);
     LvpGartFlush(Hw, LVP_VM_TEST_VMID);
+    // Old fault records out of the way (radeon's cik_irq_process clears them the same way), so that what the test
+    // reads afterwards is its own.
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, 4 | 1);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, 4);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT0_CNTL2, 1);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT0_CNTL2, 0);
+    GuardLog("liverpool: vm: now range 0x%08X..0x%08X base 0x%08X cntl 0x%08X cntl2 0x%08X, faults 0x%08X 0x%08X, PD[0] 0x%llX PT[256] 0x%llX",
+             LvpRead(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR), LvpRead(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR),
+             LvpRead(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID), LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL),
+             LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL2), LvpRead(Hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS),
+             LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), directory[0], table[256]);
 
     // The IB, at its address in VMID 1.
     words = (volatile ULONG*)ib.Va;
@@ -100,11 +111,12 @@ NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
     stored = ((volatile ULONG*)data.Va)[0x10];
     GuardLog("liverpool: vm: directory MC 0x%llX table MC 0x%llX, IB VA 0x%llX: fence 0x%X/0x%X after %lu us, scratch 0x%08X, memory 0x%08X",
              directoryMc, tableMc, LVP_VM_TEST_IB_VA, Hw->WbData[LVP_WB_GFX_FENCE], sequence, waited, scratch, stored);
-    GuardLog("liverpool: vm: context1 cntl 0x%08X base 0x%08X fault status 0x%08X addr 0x%08X client 0x%08X, context0 fault 0x%08X, CP_STAT 0x%08X rptr 0x%X",
-             LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL), LvpRead(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID),
+    GuardLog("liverpool: vm: faults: context1 0x%08X addr 0x%08X client 0x%08X, context0 0x%08X addr 0x%08X",
              LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
              LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT), LvpRead(Hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS),
-             LvpRead(Hw, LVP_mmCP_STAT), LvpRead(Hw, LVP_mmCP_RB0_RPTR));
+             LvpRead(Hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR));
+    GuardLog("liverpool: vm: CP_STAT 0x%08X rptr 0x%X wptr 0x%X GRBM_STATUS 0x%08X",
+             LvpRead(Hw, LVP_mmCP_STAT), LvpRead(Hw, LVP_mmCP_RB0_RPTR), Hw->Gfx.Wptr, LvpRead(Hw, LVP_mmGRBM_STATUS));
     if (Hw->WbData[LVP_WB_GFX_FENCE] != sequence) {
         GuardLog("liverpool: vm: FAIL the fence behind the IB did not arrive: the CP is stuck");
         status = STATUS_IO_TIMEOUT;
