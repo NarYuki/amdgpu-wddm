@@ -544,7 +544,19 @@ NTSTATUS VidMmUpdatePageTable(_In_ const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE*
     NTSTATUS status;
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&g_VidMm.CpuUpdateLock);
-    status = VidMmUpdatePageTableLocked(Update);
+    if (Update != NULL && Update->NumPageTableEntries > BC250_VIDMM_PTES) {
+        // A Liverpool root (32768 entries) in pieces of what CpuEntries holds; each piece is a complete update.
+        DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE piece = *Update;
+        UINT done = 0;
+        status = STATUS_SUCCESS;
+        while (NT_SUCCESS(status) && done < Update->NumPageTableEntries) {
+            piece.StartIndex = Update->StartIndex + done;
+            piece.NumPageTableEntries = min(BC250_VIDMM_PTES, Update->NumPageTableEntries - done);
+            piece.pPageTableEntries = Update->pPageTableEntries + (Update->Flags.Repeat ? 0 : done);
+            status = VidMmUpdatePageTableLocked(&piece);
+            done += piece.NumPageTableEntries;
+        }
+    } else status = VidMmUpdatePageTableLocked(Update);
     ExReleasePushLockExclusive(&g_VidMm.CpuUpdateLock);
     KeLeaveCriticalRegion();
     return status;

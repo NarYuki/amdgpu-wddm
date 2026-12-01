@@ -391,6 +391,21 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
         return;
     }
     hw->Recorded = TRUE;
+    // Test-only, one shot: Ps4GpuInjectPagingHang = N in the driver's software key makes the full table's N-th paging
+    // job wait on SDMA for a value that never comes (liverpool_wddm.c), so that the TDR and the SDMA reset of the
+    // adapter reset run once on purpose. The value is deleted here, before it is used: a crash cannot repeat it.
+    hw->InjectPagingHang = 0;
+    if (g_EntryFullTable &&
+        NT_SUCCESS(IoOpenDeviceRegistryKey(Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_READ | KEY_WRITE, &key))) {
+        ULONG inject = 0;
+        if (NT_SUCCESS(ReadValue(key, L"Ps4GpuInjectPagingHang", &inject))) {
+            DeleteValue(key, L"Ps4GpuInjectPagingHang");
+            (void)ZwFlushKey(key);
+            hw->InjectPagingHang = inject;
+            GuardLog("liverpool: stage: TEST injection armed: paging job %lu will hang on SDMA0 (value deleted)", inject);
+        }
+        ZwClose(key);
+    }
 }
 
 void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG BarBytes, BOOLEAN InterruptIsMessage)

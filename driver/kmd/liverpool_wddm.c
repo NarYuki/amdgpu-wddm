@@ -140,7 +140,23 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
     }
     out = hw->PagingScratch;
     wptr = ring->Wptr;
-    n = LvpCikJobEmit((const unsigned int*)Stream, Dwords, wptr, out, (unsigned int*)hw->PagingIb.Va, hw->PagingIb.Gpu,
+    n = 0;
+    // Test only: POLL_REG_MEM on the fence slot for a value no job ever writes (cik_sdma_ring_emit_pipeline_sync's
+    // packet: memory, function "equal", retry count 0xFFF = forever), so this job does not retire.
+    if (hw->InjectPagingHang != 0 && (ULONG)hw->PagingJobs + 1 == hw->InjectPagingHang) {
+        const ULONGLONG poll = hw->PagingFence.Gpu + 0x800;
+        ((volatile ULONG*)hw->PagingFence.Va)[0x200] = 0;
+        out[n++] = 8u | (1u << 31) | (3u << 28);        // SDMA_OPCODE_POLL_REG_MEM, mem, func equal
+        out[n++] = (ULONG)poll & 0xFFFFFFFCu;
+        out[n++] = (ULONG)(poll >> 32);
+        out[n++] = 0xDEAD5EEDu;
+        out[n++] = 0xFFFFFFFFu;
+        out[n++] = (0xFFFu << 16) | 10u;
+        GuardLog("liverpool: wddm: TEST paging job %lu: SDMA0 now waits for 0x%llX = 0xDEAD5EED, which never comes",
+                 hw->InjectPagingHang, poll);
+        hw->InjectPagingHang = 0;
+    }
+    n += LvpCikJobEmit((const unsigned int*)Stream, Dwords, wptr, out, (unsigned int*)hw->PagingIb.Va, hw->PagingIb.Gpu,
                       &ibUsed, &writes);
     n += LvpCikFence(out + n, FenceMc, Seq);
     n += LvpCikTrap(out + n);

@@ -148,6 +148,7 @@ typedef struct _LVP_HW {
     BOOLEAN PagingStarted;          // GfxLiverpoolStart succeeded: GfxLiverpoolStop is owed
     volatile LONG PagingJobs, PagingRefused, PagingWrites, PagingTraps;
     ULONGLONG PagingLargest;        // dwords of the largest job
+    ULONG InjectPagingHang;         // test only (liverpool_hw.c): the job number that waits forever, 0 = none
 } LVP_HW;
 
 void LvpWddmRelease(_Inout_ LVP_HW* Hw);   // liverpool_wddm.c: after SDMA is halted (Teardown)
