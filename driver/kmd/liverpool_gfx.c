@@ -202,6 +202,34 @@ static BOOLEAN EmitFence(_Inout_ LVP_HW* Hw, BOOLEAN Interrupt, _Out_ ULONG* Seq
     return LvpRingSubmit(Hw, &Hw->Gfx, packet, count);
 }
 
+static ULONGLONG GpuClockCounter(_In_ LVP_HW* Hw)       // gfx_v7_0_get_gpu_clock_counter
+{
+    ULONGLONG clock;
+    LvpWrite(Hw, LVP_mmRLC_CAPTURE_GPU_CLOCK_COUNT, 1);
+    clock = LvpRead(Hw, LVP_mmRLC_GPU_CLOCK_COUNT_LSB);
+    return clock | ((ULONGLONG)LvpRead(Hw, LVP_mmRLC_GPU_CLOCK_COUNT_MSB) << 32);
+}
+
+// The engine clock as the firmware left it, measured and not set: the RLC's free-running GPU clock counter against
+// the CPU's performance counter over 20 ms. This driver programs no clock (Linux forces the maximum through an SMU
+// mailbox on this console; that is not done here), so this number is what every later performance figure rests on.
+static void MeasureGpuClock(_In_ LVP_HW* Hw)
+{
+    LARGE_INTEGER frequency, begin, end;
+    ULONGLONG first, second, ticks;
+
+    begin = KeQueryPerformanceCounter(&frequency);
+    first = GpuClockCounter(Hw);
+    KeStallExecutionProcessor(20000);
+    end = KeQueryPerformanceCounter(NULL);
+    second = GpuClockCounter(Hw);
+    ticks = (ULONGLONG)(end.QuadPart - begin.QuadPart);
+    if (ticks == 0 || frequency.QuadPart <= 0) return;
+    GuardLog("liverpool: gfx: GPU clock counter 0x%llX -> 0x%llX in %llu us: %llu kHz (Linux's nominal engine clock for this chip is 800000 kHz)",
+             first, second, ticks * 1000000ull / (ULONGLONG)frequency.QuadPart,
+             (second - first) * (ULONGLONG)frequency.QuadPart / ticks / 1000ull);
+}
+
 NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
 {
     ULONG* stream;
@@ -244,6 +272,7 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
     GuardLog("liverpool: rlc: started, version %lu, RLC_CNTL 0x%08X RLC_GPM_STAT 0x%08X GRBM_STATUS 0x%08X",
              Hw->Fw[LVP_FW_RLC].Info.Version, LvpRead(Hw, LVP_mmRLC_CNTL), LvpRead(Hw, LVP_mmRLC_GPM_STAT),
              LvpRead(Hw, LVP_mmGRBM_STATUS));
+    MeasureGpuClock(Hw);
     if (!(LvpRead(Hw, LVP_mmRLC_CNTL) & LVP_RLC_CNTL_ENABLE_F32)) {
         GuardLog("liverpool: rlc: FAIL the enable does not read back");
         return STATUS_DEVICE_HARDWARE_ERROR;

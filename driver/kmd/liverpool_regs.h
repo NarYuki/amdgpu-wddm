@@ -179,6 +179,9 @@
 #define LVP_mmRLC_LB_CNTR_INIT                          0x30DB
 #define LVP_mmRLC_GPM_UCODE_ADDR                        0x30E2
 #define LVP_mmRLC_GPM_UCODE_DATA                        0x30E3
+#define LVP_mmRLC_GPU_CLOCK_COUNT_LSB                   0x30E4
+#define LVP_mmRLC_GPU_CLOCK_COUNT_MSB                   0x30E5
+#define LVP_mmRLC_CAPTURE_GPU_CLOCK_COUNT               0x30E6
 #define LVP_mmRLC_UCODE_CNTL                            0x30E7
 #define LVP_mmRLC_GPM_STAT                              0x3100
 #define LVP_mmRLC_CGCG_CGLS_CTRL                        0x3109
