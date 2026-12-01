@@ -18,6 +18,7 @@ enum class Reason {
     KillSwitch,       // DesktopRouter DwmForceCpu is a DWORD other than 0
     SwitchesOff,      // RequireKmdSwitches is on and the two KMD desktop switches are not both 1
     Hosted,           // all conditions met: the hosted GPU UMD
+    AdapterReset,     // PS4 (Liverpool): the adapter was reset after this process's first hosted decision
 };
 
 // Everything the decision reads, as the router found it for one OpenAdapter call.
@@ -59,6 +60,25 @@ inline Decision Decide(const Inputs &in)
     return {Route::Hosted, Reason::Hosted};
 }
 
+// PS4 (Liverpool) desktop reset gate. A compositor whose GPU work hangs reopens the adapter after every recovery and
+// hangs it again; the sixth timeout within a minute is a VIDEO_TDR_FAILURE (0x116) bugcheck. So a hosted decision is
+// final only until the adapter is reset: the first hosted decision of a process records HangRecovery\AdapterRestarts
+// (*base), and a later one that finds the count above it takes the CPU UMD for the rest of the process. The base is
+// per process and in memory only: dwm.exe cannot write HKLM, and a new compositor process gets one more try. An
+// unreadable count leaves the decision as it is (no base is taken from an unknown value).
+inline Decision DesktopResetGate(Decision d, bool restarts_known, unsigned long restarts, bool *base_set,
+                                 unsigned long *base)
+{
+    if (d.route != Route::Hosted || !restarts_known) return d;
+    if (!*base_set) {
+        *base_set = true;
+        *base = restarts;
+        return d;
+    }
+    if (restarts != *base) return {Route::Cpu, Reason::AdapterReset};
+    return d;
+}
+
 inline const char *ReasonName(Reason r)
 {
     switch (r) {
@@ -66,6 +86,7 @@ inline const char *ReasonName(Reason r)
     case Reason::KillSwitch: return "kill-switch";
     case Reason::SwitchesOff: return "kmd-switches-off";
     case Reason::Hosted: return "hosted";
+    case Reason::AdapterReset: return "adapter-reset";
     }
     return "unknown";
 }

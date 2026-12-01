@@ -515,6 +515,7 @@ static const char *TellCompositor(const wchar_t *exe, const D3D10DDIARG_OPENADAP
 static unsigned CpuRouteWord(const Decision &d)
 {
     if (d.route == Route::Hosted) return BC250_DESKTOP_ROUTE_FALLBACK; // the hosted open failed
+    if (d.reason == Reason::AdapterReset) return BC250_DESKTOP_ROUTE_FALLBACK; // the GPU route was given up
     return d.reason == Reason::KillSwitch ? BC250_DESKTOP_ROUTE_KILL_SWITCH : BC250_DESKTOP_ROUTE_SWITCHES_OFF;
 }
 
@@ -709,8 +710,16 @@ static HRESULT Forward(const char *entry, D3D10DDIARG_OPENADAPTER *args, size_t 
     wchar_t exeBuffer[PathChars];
     exeBuffer[0] = 0;
     const wchar_t *exe = ExeBase(exeBuffer, PathChars); // exeBuffer keeps the full image path
-    const Decision d = Decide({exe, c.clients, c.force_cpu, c.require_switches, c.blit_on, c.interop_on});
+    Decision d = Decide({exe, c.clients, c.force_cpu, c.require_switches, c.blit_on, c.interop_on});
     if (d.reason == Reason::NotHostedClient) return ForwardApp(c, exeBuffer, exe, entry, args, tableBytes);
+    if (d.route == Route::Hosted) {
+        // PS4: the desktop reset gate (router-policy.h DesktopResetGate). OpenAdapter calls of one process are not
+        // concurrent in practice; a race would only take the base twice from the same count.
+        static bool resetBaseSet = false;
+        static unsigned long resetBase = 0;
+        const RouterStartState s = ReadRouterStartState();
+        d = DesktopResetGate(d, s.restarts_known, s.restarts, &resetBaseSet, &resetBase);
+    }
     // Desktop: dwm.exe and HostedClients, as router 5BBEB783.
     HRESULT hostedHr = S_FALSE; // not tried
     char recordWord[32];
