@@ -1037,7 +1037,11 @@ static BOOLEAN GfxSubmitArmed(_In_ const BC250_GFX* gfx)
     // Stage 8 and not 6: the fence carries AMDGPU_FENCE_FLAG_INT, and without the interrupt sources of stage 8 the
     // completion would never be reported, only polled. Without the IH ring stage 8 cannot have run at all (GfxEscape).
     return gfx != NULL && gfx->SubmitGate && gfx->SetUp && !gfx->PowerSuspended && !gfx->Failed && gfx->SubmitFailed == 0 &&
-           gfx->StagesDone >= BC250_GFX_STAGE_INTERRUPTS;
+           (gfx->StagesDone >= BC250_GFX_STAGE_INTERRUPTS
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+            || gfx->Liverpool != NULL       // its own interrupt path (liverpool_hw.c LiverpoolDpc)
+#endif
+           );
 }
 
 static BOOLEAN GfxSubmitReadyAccess(_In_ const BC250_DEVICE* Device)
@@ -1843,6 +1847,17 @@ static BOOLEAN GfxFenceArrivedAccess(_Inout_ BC250_DEVICE* Device, ULONG Seq)
     // One read of a GTT page the CP writes. The outer lifetime reference protects
     // the device and fence page against concurrent FINI or Stop. SubmitAdev is only ever non-NULL between a submission and the teardown that frees
     // the page, and pnp.c drains ih.c's DPCs before that teardown runs (see the field's comment).
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    if (gfx != NULL && gfx->Liverpool != NULL) {
+        ULONG observed;
+        LONG pending = InterlockedCompareExchange(&gfx->SubmitInFlight, 0, 0);
+        if (Seq == 0 || !LiverpoolNode0Fence(Device, &observed) || !bc250_fence_reached(observed, Seq)) return FALSE;
+        if (pending && bc250_fence_reached(observed, (ULONG)pending) &&
+            InterlockedCompareExchange(&gfx->SubmitInFlight, 0, pending) == pending)
+            GfxRetireSignal(Device);
+        return TRUE;
+    }
+#endif
     if (gfx == NULL || gfx->SubmitAdev == NULL || Seq == 0) return FALSE;
     {
         ULONG observed = (ULONG)bc250_gfx_fence_read(gfx->SubmitAdev, BC250_SUBMIT_FENCE_SLOT);
@@ -1891,6 +1906,13 @@ BOOLEAN GfxFenceObserved(_Inout_ BC250_DEVICE* Device, _Out_ ULONG* Value)
     if (GfxAccessAcquire(Device) == NULL) return FALSE;
     gfx = (BC250_GFX*)Device->Gfx;
     observed = gfx != NULL && gfx->SubmitAdev != NULL;
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    if (gfx != NULL && gfx->Liverpool != NULL) {
+        observed = LiverpoolNode0Fence(Device, Value);
+        GfxAccessRelease(Device);
+        return observed;
+    }
+#endif
     if (observed)
         *Value = (ULONG)bc250_gfx_fence_read(gfx->SubmitAdev, BC250_SUBMIT_FENCE_SLOT);
     GfxAccessRelease(Device);
@@ -1927,11 +1949,19 @@ BOOLEAN GfxReopenAfterAbort(_Inout_ BC250_DEVICE* Device)
     gfx = (BC250_GFX*)Device->Gfx;
     adev = (gfx != NULL) ? gfx->SubmitAdev : NULL;
 #if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
-    // Liverpool: node 0 has no ring yet, so nothing of it is in flight: reopened as idle.
+    // Liverpool: reopened when node 0 is idle (its fence reached the last job), as below.
     if (gfx != NULL && gfx->Liverpool != NULL) {
-        InterlockedExchange(&gfx->SubmitFailed, 0);
+        ULONG observed = 0;
+        pending = InterlockedCompareExchange(&gfx->SubmitInFlight, 0, 0);
+        idle = pending == 0 || (LiverpoolNode0Fence(Device, &observed) && bc250_fence_reached(observed, (ULONG)pending));
+        if (idle) {
+            if (pending != 0) (void)InterlockedCompareExchange(&gfx->SubmitInFlight, 0, pending);
+            InterlockedExchange(&gfx->SubmitFailed, 0);
+        }
+        GuardLog("gfx: liverpool node 0 %s after an aborted fence (seq %lu, fence 0x%X)", idle ? "reopened" : "NOT reopened",
+                 (ULONG)pending, observed);
         GfxAccessRelease(Device);
-        return TRUE;
+        return idle;
     }
 #endif
     if (gfx == NULL || adev == NULL) { GfxAccessRelease(Device); return FALSE; }
@@ -2259,6 +2289,24 @@ NTSTATUS GfxSubmitIb(_Inout_ BC250_DEVICE* Device, ULONG Vmid, ULONGLONG RootPhy
 
     *Seq = 0;
     if (VmidUsed != NULL) *VmidUsed = 0;
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    // Liverpool: node 0 on the GFX ring (liverpool_wddm.c). Only user-mode contexts: the driver-built DMA buffers of
+    // the BC-250 (GDI, blits) hold GFX10 packets and stay refused, as with the gate closed.
+    if (Device->Liverpool) {
+        gfx = GfxAccessAcquire(Device);
+        if (gfx == NULL) return STATUS_DEVICE_NOT_READY;
+        if (!GfxSubmitArmed(gfx)) status = STATUS_ACCESS_DENIED;
+        else if (Identity == NULL || !(Identity->ContextFlags & BC250_PJ_CTX_UMD)) status = STATUS_ACCESS_DENIED;
+        else status = LiverpoolNode0Submit(Device, RootPhysical, GpuAddress, SizeBytes, Seq);
+        if (NT_SUCCESS(status)) {
+            gfx->SubmitSeq = *Seq;
+            InterlockedExchange(&gfx->SubmitInFlight, (LONG)*Seq);
+            if (VmidUsed != NULL) *VmidUsed = 1;
+        }
+        GfxAccessRelease(Device);
+        return status;
+    }
+#endif
     ProgressEnter(ProgressSiteGfxSubmit);   // before GartLock: a wait for it counts as inside
     // PASSIVE_LEVEL only, because of this: DxgkDdiSubmitCommandVirtual is annotated PASSIVE_LEVEL
     // (d3dkmddi.h) and DxgkDdiSubmitCommand is not, which is exactly why the paging path may not come here.
@@ -5070,7 +5118,7 @@ NTSTATUS GfxLiverpoolStart(_Inout_ BC250_DEVICE* Device, _In_ const LIVERPOOL_PA
     gfx->Sequence.Name = "gfx";
     gfx->Liverpool = lvp;
     gfx->SetUp = TRUE;                  // GfxPagingSubmitReady's own condition; GfxStop never sees it (GfxLiverpoolStop)
-    gfx->SubmitGate = FALSE;            // node 0 has no ring yet: its non-empty submissions fail as with the gate closed
+    gfx->SubmitGate = TRUE;             // node 0 on the GFX ring (liverpool_wddm.c LiverpoolNode0Submit)
     gfx->PagingGate = TRUE;
     gfx->PagingCpuBootstrap = FALSE;    // page table updates go through the paging node, in order, as on the BC-250
     gfx->VmidPoolGate = FALSE;

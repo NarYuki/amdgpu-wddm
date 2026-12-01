@@ -86,6 +86,13 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
                             ULONGLONG FenceMc, ULONG Seq);
 void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device);     // liverpool_wddm.c, from the interrupt DPC
 void LiverpoolFullTableDisarm(void);    // liverpool_hw.c: after a failed full-table start
+// liverpool_wddm.c: node 0 on the GFX ring. Submit: PASSIVE_LEVEL, serialized by the caller; STATUS_DEVICE_BUSY when
+// the ring is full or a job of another root is still running. Fence: any IRQL. Recover: PASSIVE_LEVEL, inside the
+// adapter reset; TRUE when node 0 is idle afterwards (by itself or after a GFX restart).
+NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysical, ULONGLONG Va, ULONG Bytes,
+                              _Out_ ULONG* Seq);
+BOOLEAN LiverpoolNode0Fence(_In_ BC250_DEVICE* Device, _Out_ ULONG* Value);
+BOOLEAN LiverpoolNode0Recover(_Inout_ BC250_DEVICE* Device);
 // liverpool_caps.c: the UMD caps blob (DXGKQAITYPE_UMDRIVERPRIVATE) of a Liverpool device, Bytes >= UMD_CAPS_BYTES.
 NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) PVOID Out, ULONG Bytes);
 // wddm.c's adapter reset on a Liverpool device (liverpool_wddm.c, gfx.c).

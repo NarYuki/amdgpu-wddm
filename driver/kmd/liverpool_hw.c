@@ -114,6 +114,7 @@ NTSTATUS LvpRingCreate(_In_ LVP_HW* Hw, _Out_ LVP_RING* Ring, _In_z_ const char*
         return status;
     }
     Ring->Data = (volatile ULONG*)Ring->Mem.Va;
+    KeInitializeSpinLock(&Ring->Lock);
     Ring->Dwords = Bytes / 4;
     Ring->AlignMask = AlignMask;
     Ring->Nop = Nop;
@@ -138,15 +139,22 @@ void LvpRingReset(_Inout_ LVP_RING* Ring)       // amdgpu_ring_clear_ring: all n
 
 BOOLEAN LvpRingSubmit(_In_ LVP_HW* Hw, _Inout_ LVP_RING* Ring, _In_reads_(Count) const ULONG* Dwords, ULONG Count)
 {
-    const ULONG pad = LvpRingPad(Ring->Wptr + Count, Ring->AlignMask);
-    ULONG i;
+    ULONG pad, i;
+    KIRQL irql;
 
-    if (Ring->Data == NULL || Count + pad > LvpRingFree(Ring->Wptr, Ring->GetRptr(Hw, Ring), Ring->Dwords)) return FALSE;
+    if (Ring->Data == NULL) return FALSE;
+    KeAcquireSpinLock(&Ring->Lock, &irql);
+    pad = LvpRingPad(Ring->Wptr + Count, Ring->AlignMask);
+    if (Count + pad > LvpRingFree(Ring->Wptr, Ring->GetRptr(Hw, Ring), Ring->Dwords)) {
+        KeReleaseSpinLock(&Ring->Lock, irql);
+        return FALSE;
+    }
     for (i = 0; i < Count; i++) Ring->Data[(Ring->Wptr + i) & (Ring->Dwords - 1)] = Dwords[i];
     for (i = 0; i < pad; i++) Ring->Data[(Ring->Wptr + Count + i) & (Ring->Dwords - 1)] = Ring->Nop;
     Ring->Wptr = (Ring->Wptr + Count + pad) & (Ring->Dwords - 1);
     KeMemoryBarrier();      // the ring contents before the pointer that makes the engine read them
     Ring->SetWptr(Hw, Ring);
+    KeReleaseSpinLock(&Ring->Lock, irql);
     return TRUE;
 }
 
@@ -531,5 +539,5 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
     LvpIhDrain(hw);
     // Stage 2: the paging node's fence is memory; read it on every interrupt (its own trap, and the display's
     // vertical interrupts the firmware left on, ~60 a second, as a backstop). Reads Device->Wddm itself.
-    if (Device->FullWddm) { WddmGpuFencePaging(Device); LiverpoolFullReport(Device); }
+    if (Device->FullWddm) { WddmGpuFencePaging(Device); WddmGpuFence(Device); LiverpoolFullReport(Device); }
 }

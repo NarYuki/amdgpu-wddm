@@ -231,28 +231,14 @@ static void MeasureGpuClock(_In_ LVP_HW* Hw)
              (second - first) * (ULONGLONG)frequency.QuadPart / ticks / 1000ull);
 }
 
-NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
+// Everything of the GFX bring-up that touches the chip, from the soft reset to the ring test: LvpGfxStart's, and
+// the recovery's (LvpGfxRestart) with the memory already there. The ring starts again at position 0.
+static NTSTATUS GfxBringUp(_Inout_ LVP_HW* Hw)
 {
     ULONG* stream;
-    ULONG packet[3], count, tmp, scratch, waited, sequence;
+    ULONG packet[3], count, tmp, scratch, waited;
     ULONGLONG address;
-    LONG interruptsBefore;
     NTSTATUS status;
-
-    status = LvpUcodeLoad(Hw);
-    if (!NT_SUCCESS(status)) return status;
-    status = LvpMemAllocate(&Hw->Wb, LVP_GPU_PAGE_SIZE);
-    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &Hw->Wb);
-    if (NT_SUCCESS(status)) status = LvpRingCreate(Hw, &Hw->Gfx, "gfx", LVP_GFX_RING_BYTES, 0xFF, LVP_GFX_NOP);
-    if (!NT_SUCCESS(status)) {
-        GuardLog("liverpool: gfx: FAIL no ring or write-back memory 0x%08X", (ULONG)status);
-        return status;
-    }
-    Hw->WbData = (volatile ULONG*)Hw->Wb.Va;
-    Hw->Gfx.SetWptr = GfxSetWptr;
-    Hw->Gfx.GetRptr = GfxGetRptr;
-    Hw->FenceSequence = 0x1000;
-    Hw->DeferredPending = FALSE;
 
     // The one line of gfx_v7_0_constants_init this stage takes: a register read of the GFX block times out.
     LvpWrite(Hw, LVP_mmGRBM_CNTL, 0xFFu << LVP_GRBM_CNTL_READ_TIMEOUT_SHIFT);
@@ -358,6 +344,47 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
         return STATUS_IO_TIMEOUT;
     }
     GuardLog("liverpool: gfx: PASS ring test (the CP fetched its ring through the GART)");
+    return STATUS_SUCCESS;
+}
+
+// The recovery of node 0 (liverpool_wddm.c LiverpoolNode0Recover): the CP is stuck on a job that will not end. Halt,
+// soft reset, the 3D constants again (a GFX soft reset may clear them), the microcode, the ring from 0, the ring test.
+NTSTATUS LvpGfxRestart(_Inout_ LVP_HW* Hw)
+{
+    NTSTATUS status;
+    if (Hw->Mmio == NULL || Hw->Gfx.Data == NULL || Hw->WbData == NULL) return STATUS_DEVICE_NOT_READY;
+    Hw->GfxRunning = FALSE;
+    status = GfxBringUp(Hw);
+    if (NT_SUCCESS(status))
+        LvpWrite(Hw, LVP_mmCP_INT_CNTL_RING0, LvpRead(Hw, LVP_mmCP_INT_CNTL_RING0) | LVP_CP_INT_CNTL_TIME_STAMP_INT_ENABLE);
+    return status;
+}
+
+NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
+{
+    ULONG* stream;
+    ULONG packet[3], count, tmp, scratch, waited, sequence;
+    ULONGLONG address;
+    LONG interruptsBefore;
+    NTSTATUS status;
+
+    status = LvpUcodeLoad(Hw);
+    if (!NT_SUCCESS(status)) return status;
+    status = LvpMemAllocate(&Hw->Wb, LVP_GPU_PAGE_SIZE);
+    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &Hw->Wb);
+    if (NT_SUCCESS(status)) status = LvpRingCreate(Hw, &Hw->Gfx, "gfx", LVP_GFX_RING_BYTES, 0xFF, LVP_GFX_NOP);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: gfx: FAIL no ring or write-back memory 0x%08X", (ULONG)status);
+        return status;
+    }
+    Hw->WbData = (volatile ULONG*)Hw->Wb.Va;
+    Hw->Gfx.SetWptr = GfxSetWptr;
+    Hw->Gfx.GetRptr = GfxGetRptr;
+    Hw->FenceSequence = 0x1000;
+    Hw->DeferredPending = FALSE;
+
+    status = GfxBringUp(Hw);
+    if (!NT_SUCCESS(status)) return status;
 
     // The fence: the CP writes memory through the GART, and raises the end-of-pipe interrupt.
     interruptsBefore = Hw->IhInterrupts;

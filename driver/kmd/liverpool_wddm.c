@@ -62,6 +62,8 @@ NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device)
     if (NT_SUCCESS(status)) status = LvpGartMap(hw, &hw->PagingFence);
     if (NT_SUCCESS(status)) status = LvpMemAllocate(&hw->PagingIb, LVP_PAGING_IB_BYTES);
     if (NT_SUCCESS(status)) status = LvpGartMap(hw, &hw->PagingIb);
+    if (NT_SUCCESS(status)) status = LvpMemAllocate(&hw->Node0Fence, LVP_GPU_PAGE_SIZE);
+    if (NT_SUCCESS(status)) status = LvpGartMap(hw, &hw->Node0Fence);
     if (NT_SUCCESS(status)) {
         hw->PagingScratch = (unsigned int*)ExAllocatePool2(POOL_FLAG_NON_PAGED, LVP_PAGING_SCRATCH_DWORDS * 4, LVP_TAG);
         if (hw->PagingScratch == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
@@ -92,6 +94,18 @@ NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device)
         return status;
     }
     hw->PagingStarted = TRUE;
+    // Node 0: VMID 1 spans the whole GpuMmu address space (liverpool.h LVP_VM_VA_BITS); its directory is set per job.
+    if (hw->GfxRunning && hw->VmSaved) {
+        LvpWrite(hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, (1u << (LVP_VM_VA_BITS - 12)) - 1);
+        ((volatile ULONG*)hw->Node0Fence.Va)[0] = 0;
+        hw->Node0Seq = 0;
+        hw->Node0Root = 0;
+        hw->Node0Jobs = hw->Node0Busy = hw->Node0Resets = 0;
+        LvpWrite(hw, LVP_mmCP_INT_CNTL_RING0, LvpRead(hw, LVP_mmCP_INT_CNTL_RING0) | LVP_CP_INT_CNTL_TIME_STAMP_INT_ENABLE);
+        hw->Node0Ready = TRUE;
+        GuardLog("liverpool: wddm: node 0 on the GFX ring: VMID 1 range 0..0x%08X, fence 0x%llX",
+                 LvpRead(hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR), hw->Node0Fence.Gpu);
+    }
     // cik_sdma_set_trap_irq_state: the TRAP that ends each job raises IH source 224 on the MSI.
     LvpWrite(hw, LVP_mmSDMA0_CNTL, LvpRead(hw, LVP_mmSDMA0_CNTL) | LVP_SDMA_CNTL_TRAP_ENABLE);
     GuardLog("liverpool: wddm: paging node on SDMA0: ring %lu KiB at GART 0x%llX, IB area %lu KiB at 0x%llX, fence 0x%llX, "
@@ -106,6 +120,9 @@ void LvpWddmRelease(_Inout_ LVP_HW* Hw)
     if (Hw->PagingScratch != NULL) ExFreePoolWithTag(Hw->PagingScratch, LVP_TAG);
     Hw->PagingScratch = NULL;
     Hw->PagingStarted = FALSE;
+    Hw->Node0Ready = FALSE;
+    LvpGartUnmap(Hw, &Hw->Node0Fence);
+    LvpMemFree(&Hw->Node0Fence);
     LvpGartUnmap(Hw, &Hw->PagingIb);
     LvpMemFree(&Hw->PagingIb);
     LvpGartUnmap(Hw, &Hw->PagingFence);
@@ -230,4 +247,80 @@ BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device)
     GuardLog("liverpool: wddm: SDMA reset for the adapter reset: status before 0x%08X, after 0x%08X, resume 0x%08X",
              before, LvpRead(hw, LVP_mmSDMA0_STATUS_REG), (ULONG)status);
     return NT_SUCCESS(status) && hw->SdmaRunning;
+}
+
+// ---- node 0: the GFX ring ---------------------------------------------------------------------------------------
+//
+// One job: the directory of its process into VMID 1 and a TLB invalidate (gfx_v7_0_ring_emit_vm_flush), the IB in
+// VMID 1 (gfx_v7_0_ring_emit_ib_gfx), and the fence with the end-of-pipe interrupt (gfx_v7_0_ring_emit_fence_gfx),
+// whose DPC reports it (LiverpoolDpc -> WddmGpuFence). One VMID for every process: a job of another root waits until
+// the ring is idle (STATUS_DEVICE_BUSY makes wddm.c hold it). The directory is named by its CPU physical address,
+// which GMC v7 takes for a directory entry and a base as well as the MC one (level 6, measured).
+#define LVP_NODE0_VMID 1u
+
+BOOLEAN LiverpoolNode0Fence(_In_ BC250_DEVICE* Device, _Out_ ULONG* Value)
+{
+    LVP_HW* hw = Hw(Device);
+    *Value = 0;
+    if (hw == NULL || !hw->Node0Ready || hw->Node0Fence.Va == NULL) return FALSE;
+    *Value = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+    return TRUE;
+}
+
+NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysical, ULONGLONG Va, ULONG Bytes,
+                              _Out_ ULONG* Seq)
+{
+    LVP_HW* hw = Hw(Device);
+    ULONG packet[64], n, seq, done;
+
+    *Seq = 0;
+    if (hw == NULL || !hw->Node0Ready || !hw->GfxRunning) return STATUS_DEVICE_NOT_READY;
+    if (Bytes == 0 || (Bytes & 3) != 0 || Bytes / 4 > 0xFFFFFu || (Va & 3) != 0 || RootPhysical == 0 ||
+        (RootPhysical & 0xFFFull) != 0 || (Va >> LVP_VM_VA_BITS) != 0)
+        return STATUS_INVALID_PARAMETER;
+    done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+    if (done != hw->Node0Seq && RootPhysical != hw->Node0Root) {
+        InterlockedIncrement(&hw->Node0Busy);
+        return STATUS_DEVICE_BUSY;
+    }
+    seq = hw->Node0Seq + 1;
+    if (seq == 0) seq = 1;
+    n = LvpEmitVmFlush(packet, LVP_NODE0_VMID, RootPhysical);
+    n += LvpEmitIb(packet + n, Va, Bytes / 4, LVP_NODE0_VMID);
+    n += LvpEmitFence(packet + n, hw->Node0Fence.Gpu, seq, TRUE);
+    if (!LvpRingSubmit(hw, &hw->Gfx, packet, n)) {
+        InterlockedIncrement(&hw->Node0Busy);
+        return STATUS_DEVICE_BUSY;
+    }
+    hw->Node0Seq = seq;
+    hw->Node0Root = RootPhysical;
+    *Seq = seq;
+    if (InterlockedIncrement(&hw->Node0Jobs) <= 8)
+        GuardLog("liverpool: node0: job %lu: root 0x%llX, IB 0x%llX, %lu dwords", seq, RootPhysical, Va, Bytes / 4);
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN LiverpoolNode0Recover(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = Hw(Device);
+    ULONG before;
+    NTSTATUS status;
+
+    if (hw == NULL || !hw->Node0Ready) return TRUE;
+    before = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+    if (before == hw->Node0Seq) return TRUE;
+    GuardLog("liverpool: node0: job %lu did not end (fence 0x%X): CP_STAT 0x%08X GRBM_STATUS 0x%08X rptr 0x%X wptr 0x%X, "
+             "VM fault 0x%08X addr 0x%08X", hw->Node0Seq, before, LvpRead(hw, LVP_mmCP_STAT), LvpRead(hw, LVP_mmGRBM_STATUS),
+             LvpRead(hw, LVP_mmCP_RB0_RPTR), hw->Gfx.Wptr, LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS),
+             LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR));
+    status = LvpGfxRestart(hw);
+    InterlockedIncrement(&hw->Node0Resets);
+    // Faults of the dead job out of the way, then the fence where the ring now is: nothing of it is in flight.
+    LvpWrite(hw, LVP_mmVM_CONTEXT1_CNTL2, 4 | 1);
+    LvpWrite(hw, LVP_mmVM_CONTEXT1_CNTL2, 4);
+    ((volatile ULONG*)hw->Node0Fence.Va)[0] = hw->Node0Seq;
+    hw->Node0Root = 0;
+    GuardLog("liverpool: node0: GFX restart 0x%08X (reset %ld), CP_STAT 0x%08X", (ULONG)status, hw->Node0Resets,
+             LvpRead(hw, LVP_mmCP_STAT));
+    return NT_SUCCESS(status);
 }

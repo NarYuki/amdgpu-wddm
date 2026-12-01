@@ -9187,7 +9187,11 @@ static BOOLEAN WddmAdapterReset(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM
 
     // 5. The witnesses: the rings from their fence memory, then three register samples about 1 ms apart.
     // Liverpool: a paging job that did not retire is ended by an SDMA reset before the witnesses are read.
-    if (Device->Liverpool) (void)GfxLiverpoolPagingRecover(Device);
+    if (Device->Liverpool) {
+        (void)GfxLiverpoolPagingRecover(Device);
+        // and a node 0 job that did not end by a GFX restart; its in-flight mark then goes (GfxReopenAfterAbort).
+        if (LiverpoolNode0Recover(Device)) (void)GfxReopenAfterAbort(Device);
+    }
     GfxRingsRetired(Device, &rings, &sdmaRingInUse);
     for (i = 0; i < BC250_ADAPTER_SAMPLES; i++) {
         if (i != 0) {

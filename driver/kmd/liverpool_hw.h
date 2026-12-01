@@ -40,6 +40,7 @@ typedef struct _LVP_RING {
     ULONG Instance;         // SDMA: 0 or 1
     void (*SetWptr)(struct _LVP_HW* Hw, struct _LVP_RING* Ring);
     ULONG (*GetRptr)(struct _LVP_HW* Hw, struct _LVP_RING* Ring);
+    KSPIN_LOCK Lock;        // LvpRingSubmit: the start, the present path's deferred test and node 0 share the GFX ring
 } LVP_RING;
 
 typedef struct _LVP_FW {
@@ -149,6 +150,12 @@ typedef struct _LVP_HW {
     volatile LONG PagingJobs, PagingRefused, PagingWrites, PagingTraps;
     ULONGLONG PagingLargest;        // dwords of the largest job
     ULONG InjectPagingHang;         // test only (liverpool_hw.c): the job number that waits forever, 0 = none
+    // Node 0 of the full table (liverpool_wddm.c): IBs of user-mode contexts on the GFX ring, in VMID 1.
+    LVP_MEM Node0Fence;             // dword 0: the sequence of the last finished job (EOP write)
+    BOOLEAN Node0Ready;
+    ULONG Node0Seq;                 // the last sequence on the ring
+    ULONGLONG Node0Root;            // the page directory VMID 1 points at (physical, as GMC v7 takes it)
+    volatile LONG Node0Jobs, Node0Busy, Node0Resets;
 } LVP_HW;
 
 void LvpWddmRelease(_Inout_ LVP_HW* Hw);   // liverpool_wddm.c: after SDMA is halted (Teardown)
@@ -194,6 +201,7 @@ void LvpUcodeWrite(_In_ LVP_HW* Hw, _In_ const LVP_FW* Fw, ULONG AddrReg, ULONG 
 // ---- liverpool_gfx.c -------------------------------------------------------------------------------------------
 NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw);                   // level 4
 NTSTATUS LvpGfxConstantsInit(_Inout_ LVP_HW* Hw);           // liverpool_constants.c, part of level 4
+NTSTATUS LvpGfxRestart(_Inout_ LVP_HW* Hw);                 // node 0 recovery: soft reset to ring test, PASSIVE_LEVEL
 void LvpGfxStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
 void LvpGfxDeferredTest(_Inout_ LVP_HW* Hw);                // from the present path, PASSIVE_LEVEL
 
