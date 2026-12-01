@@ -5991,6 +5991,17 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
         if (device->Liverpool) {
             status = LiverpoolUmdCaps(device, QueryAdapterInfo->pOutputData, UMD_CAPS_BYTES);
             if (NT_SUCCESS(status)) VramPatchCaps(device, QueryAdapterInfo->pOutputData, UMD_CAPS_BYTES);
+            // The adapter identity trailer, by the rule below: the hosted D3D UMD (DWM) takes its LUID from it.
+            if (NT_SUCCESS(status) && QueryAdapterInfo->OutputDataSize >= BC250_ADAPTER_CAPS_BYTES) {
+                struct bc250_adapter_identity identity = {0};
+                identity.magic = BC250_ADAPTER_IDENTITY_MAGIC;
+                identity.version = BC250_ADAPTER_IDENTITY_VERSION;
+                identity.size = sizeof(identity);
+                identity.luid_low = device->StartInfo.AdapterLuid.LowPart;
+                identity.luid_high = (unsigned int)device->StartInfo.AdapterLuid.HighPart;
+                RtlCopyMemory((PUCHAR)QueryAdapterInfo->pOutputData+BC250_ADAPTER_IDENTITY_OFFSET,
+                              &identity,sizeof(identity));
+            }
             break;
         }
         status=PspReadFirmware(device,&firmware);
