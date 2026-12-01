@@ -210,9 +210,11 @@ static ULONGLONG GpuClockCounter(_In_ LVP_HW* Hw)       // gfx_v7_0_get_gpu_cloc
     return clock | ((ULONGLONG)LvpRead(Hw, LVP_mmRLC_GPU_CLOCK_COUNT_MSB) << 32);
 }
 
-// The engine clock as the firmware left it, measured and not set: the RLC's free-running GPU clock counter against
-// the CPU's performance counter over 20 ms. This driver programs no clock (Linux forces the maximum through an SMU
-// mailbox on this console; that is not done here), so this number is what every later performance figure rests on.
+// The rate of the RLC's free-running GPU clock counter, measured against the CPU's performance counter over 20 ms.
+// It is the counter behind a GPU timestamp, and it runs on the chip's reference clock (what Mesa's radeon_info calls
+// clock_crystal_freq), not on the engine clock: the console this was written on gives 99.7 MHz. The engine and
+// memory clocks themselves are only reachable through the SMC's indexed registers or the SMU, which this driver
+// does not touch; they stay as the firmware set them and are not known here.
 static void MeasureGpuClock(_In_ LVP_HW* Hw)
 {
     LARGE_INTEGER frequency, begin, end;
@@ -225,7 +227,7 @@ static void MeasureGpuClock(_In_ LVP_HW* Hw)
     second = GpuClockCounter(Hw);
     ticks = (ULONGLONG)(end.QuadPart - begin.QuadPart);
     if (ticks == 0 || frequency.QuadPart <= 0) return;
-    GuardLog("liverpool: gfx: GPU clock counter 0x%llX -> 0x%llX in %llu us: %llu kHz (Linux's nominal engine clock for this chip is 800000 kHz)",
+    GuardLog("liverpool: gfx: GPU clock counter 0x%llX -> 0x%llX in %llu us: reference clock %llu kHz (engine clock not readable without the SMC)",
              first, second, ticks * 1000000ull / (ULONGLONG)frequency.QuadPart,
              (second - first) * (ULONGLONG)frequency.QuadPart / ticks / 1000ull);
 }
