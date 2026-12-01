@@ -3298,6 +3298,8 @@ static void WddmVSyncControlNote(_Inout_ BC250_WDDM* Wddm, BOOLEAN On)
 
 static KDEFERRED_ROUTINE WddmVSyncDpcRoutine;
 static KDEFERRED_ROUTINE WddmVSyncDpcTick;
+static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm);   // flip by copy (Liverpool)
+static void WddmLiverpoolFlipCopyDrain(void);
 static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
     BC250_DEVICE* device = (BC250_DEVICE*)Context;
@@ -3315,6 +3317,8 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     InterlockedExchange64(&wddm->RingGapLastVsyncQpc, wddm->VSyncLast.QuadPart);   // C48: the software source
     InterlockedIncrement(&wddm->RingGapVsyncStampsTimer);   // 62.5 Hz, a different grid from the hardware vblank
     InterlockedIncrement(&wddm->VSyncTicks);
+    // Liverpool: the published primary goes to the firmware scan-out by a CPU copy (WddmLiverpoolFlipKick).
+    if (device->Liverpool) WddmLiverpoolFlipKick(device, wddm);
     // ControlInterrupt has not asked for CRTC_VSYNC.
     if (!wddm->VSyncEnabled) return;
 
@@ -5160,6 +5164,8 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
     KeRemoveQueueDpc(&wddm->ReportDpc);
     InterlockedExchangePointer(&Device->Wddm, NULL);
     KeFlushQueuedDpcs();                // join readers admitted before detach, even while IH remains enabled
+    // Liverpool: the VSync DPC that kicks the flip copy is joined; the copy it may have queued ends before the free.
+    if (Device->Liverpool) WddmLiverpoolFlipCopyDrain();
     // OS level-three exclusion has stopped flip DDIs and our DPCs are joined.
     // Restore the reserved POST surface before VidMm/object release can retire
     // the buffer DCN was scanning. Keep failure distinct from StopDevice success.
@@ -10339,6 +10345,124 @@ void WddmLiverpoolPictureDump(_Inout_ BC250_DEVICE* Device)
     if (wddm != NULL)
         GuardLog("liverpool: picture: blits %ld (to firmware %ld, to flip %ld, skipped %ld), last %ld rows",
                  wddm->Blits, wddm->BlitsToFirmware, wddm->BlitsToFlip, wddm->BlitSkips, wddm->BlitRowsLast);
+}
+
+// PS4 (Liverpool): flip by copy. This driver never writes a display register on Liverpool, so CRTC0 keeps scanning
+// the firmware framebuffer whatever SetVidPnSourceAddress is told. A flip there only publishes the address (the flip
+// gate is closed, WddmFlipTransaction) and the software VSync retires it with that address. What makes the flip
+// visible is this copy: every software VSync tick (DISPATCH_LEVEL) looks at the published primary, and when it
+// changed, or LVP_FLIP_COPY_REFRESH_MS went by, a system worker (PASSIVE_LEVEL) copies that surface into the
+// firmware framebuffer. One worker at a time, coalesced: a flip that arrives during a copy is taken by the next one.
+// Read-only mapping of the source, the existing write mapping of the framebuffer; no register; never blocks the
+// flip, the VSync report or a submission.
+#define LVP_FLIP_COPY_REFRESH_MS 250ull
+static WORK_QUEUE_ITEM g_LvpFlipCopyItem;
+static volatile LONG g_LvpFlipCopyBusy;
+static volatile LONG64 g_LvpFlipCopyLast;           // card address of the last copy
+static volatile LONG64 g_LvpFlipCopyStamp;          // interrupt time of the last kick
+static volatile LONG g_LvpFlipCopies, g_LvpFlipCopySkips, g_LvpFlipCopyMaxMs, g_LvpFlipCopyLogged;
+
+static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
+{
+    BC250_DEVICE* device = (BC250_DEVICE*)Parameter;
+    BC250_WDDM* wddm = (BC250_WDDM*)device->Wddm;
+    const DXGK_DISPLAY_INFORMATION* post = device->RuntimePostValid ? &device->RuntimePost : &device->Post;
+    UCHAR* framebuffer = device->RuntimePostValid ? device->RuntimeFramebuffer : device->Framebuffer;
+    const SIZE_T framebufferLength = device->RuntimePostValid ? device->RuntimeFramebufferLength : device->FramebufferLength;
+    const ULONGLONG start = KeQueryInterruptTime();
+    LONGLONG card;
+    ULONGLONG physical = 0;
+    ULONG pitch, rows, y;
+    SIZE_T bytes;
+    BOOLEAN swap;
+    const UCHAR* map;
+    PHYSICAL_ADDRESS at;
+
+    if (wddm == NULL || WddmStopping(wddm) || framebuffer == NULL || post->Width == 0 || post->Height == 0) goto out;
+    card = InterlockedCompareExchange64(&wddm->PrimaryAddress.QuadPart, 0, 0);
+    pitch = wddm->PrimaryPitch != 0 ? wddm->PrimaryPitch : post->Pitch;
+    swap = wddm->PrimaryPlaneFormat == BC250_PLANE_FORMAT_ABGR8888;
+    if (wddm->PrimaryPlaneFormat > BC250_PLANE_FORMAT_ABGR8888 || pitch < post->Width * 4u ||
+        !DcnTranslateCardAddress((ULONGLONG)card, device->VramMcBase, (ULONGLONG)device->VramPhysical.QuadPart,
+                                 device->VramLength, &physical)) {
+        InterlockedIncrement(&g_LvpFlipCopySkips);
+        goto out;
+    }
+    InterlockedExchange64(&g_LvpFlipCopyLast, card);
+    // The firmware framebuffer itself (the POST primary): nothing to copy.
+    if (physical == (ULONGLONG)post->PhysicAddress.QuadPart) goto out;
+    rows = post->Height;
+    bytes = (SIZE_T)pitch * rows;
+    if ((ULONGLONG)bytes > device->VramLength || physical - (ULONGLONG)device->VramPhysical.QuadPart > device->VramLength - bytes) {
+        InterlockedIncrement(&g_LvpFlipCopySkips);
+        goto out;
+    }
+    at.QuadPart = (LONGLONG)physical;
+    map = (const UCHAR*)VramMapCpuRange(device, at, bytes, PAGE_READONLY);
+    if (map == NULL) { InterlockedIncrement(&g_LvpFlipCopySkips); goto out; }
+    for (y = 0; y < rows; y++) {
+        const SIZE_T to = (SIZE_T)y * post->Pitch;
+        if (to + (SIZE_T)post->Width * 4 > framebufferLength) break;
+        WddmCopyColorRow(framebuffer + to, map + (SIZE_T)y * pitch, (SIZE_T)post->Width * 4, swap);
+    }
+    MmUnmapIoSpace((PVOID)map, bytes);
+    {
+        const LONG ms = (LONG)((KeQueryInterruptTime() - start) / 10000ull);
+        const LONG n = InterlockedIncrement(&g_LvpFlipCopies);
+        if (ms > g_LvpFlipCopyMaxMs) InterlockedExchange(&g_LvpFlipCopyMaxMs, ms);
+        if (n <= 4) GuardLog("liverpool: flip copy %ld: card 0x%llX physical 0x%llX pitch %lu format %lu, %lu rows in %ld ms",
+                             n, (ULONGLONG)card, physical, pitch, wddm->PrimaryPlaneFormat, y, ms);
+    }
+    LiverpoolPresented(device);
+out:
+    InterlockedExchange(&g_LvpFlipCopyBusy, 0);
+}
+
+// From the software VSync DPC (DISPATCH_LEVEL), full table on Liverpool only.
+static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm)
+{
+    const ULONGLONG now = KeQueryInterruptTime();
+    const LONGLONG card = InterlockedCompareExchange64(&Wddm->PrimaryAddress.QuadPart, 0, 0);
+    const ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&g_LvpFlipCopyStamp, 0, 0);
+
+    if (!Device->Liverpool || !Device->FullWddm || card == 0) return;
+    if (card == InterlockedCompareExchange64(&g_LvpFlipCopyLast, 0, 0) && now - last < LVP_FLIP_COPY_REFRESH_MS * 10000ull)
+        return;
+    if (InterlockedCompareExchange(&g_LvpFlipCopyBusy, 1, 0) != 0) return;
+    InterlockedExchange64(&g_LvpFlipCopyStamp, (LONG64)now);
+#pragma warning(suppress: 4996)     // ExQueueWorkItem: no device object of our own to give IoQueueWorkItem
+    ExInitializeWorkItem(&g_LvpFlipCopyItem, WddmLiverpoolFlipCopyWork, Device);
+#pragma warning(suppress: 4996)
+    ExQueueWorkItem(&g_LvpFlipCopyItem, DelayedWorkQueue);
+}
+
+// PASSIVE_LEVEL, from WddmStop: no copy may run past the stop. Bounded.
+static void WddmLiverpoolFlipCopyDrain(void)
+{
+    LARGE_INTEGER tick;
+    ULONG waited;
+    tick.QuadPart = -10000ll * 5;
+    for (waited = 0; waited < 2000 && InterlockedCompareExchange(&g_LvpFlipCopyBusy, 0, 0) != 0; waited += 5)
+        KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    if (g_LvpFlipCopies != 0 || g_LvpFlipCopySkips != 0)
+        GuardLog("liverpool: flip copy: %ld copies (longest %ld ms), %ld skipped%s", g_LvpFlipCopies, g_LvpFlipCopyMaxMs,
+                 g_LvpFlipCopySkips, waited >= 2000 ? ", A COPY WAS STILL RUNNING" : "");
+}
+
+// From the interrupt DPC on the full table: one line every 10 s, the flip and VSync counters.
+void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
+{
+    static ULONGLONG last;
+    BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
+    const ULONGLONG now = KeQueryInterruptTime();
+    if (wddm == NULL || (last != 0 && now - last < 100000000ull)) return;
+    last = now;
+    GuardLog("liverpool: flips: svpa %ld (dirql %ld) changed %ld, vsync armed %u on %u ticks %ld reports %ld, owed %u "
+             "primary 0x%llX, ctxless %ld, copies %ld (%ld ms max) skips %ld",
+             wddm->Calls[WddmDdiSetVidPnSourceAddress], wddm->FlipsAboveDispatch, wddm->Flips, (UINT)wddm->VSyncArmed,
+             (UINT)wddm->VSyncEnabled, wddm->VSyncTicks, wddm->VSyncReports, (UINT)wddm->DesiredOwed,
+             (ULONGLONG)wddm->PrimaryAddress.QuadPart, g_ContextlessPresents[0], g_LvpFlipCopies, g_LvpFlipCopyMaxMs,
+             g_LvpFlipCopySkips);
 }
 
 // The compatibility CPU path can run while a new sink is being detected.

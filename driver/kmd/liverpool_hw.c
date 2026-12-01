@@ -549,5 +549,10 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
     LvpIhDrain(hw);
     // Stage 2: the paging node's fence is memory; read it on every interrupt (its own trap, and the display's
     // vertical interrupts the firmware left on, ~60 a second, as a backstop). Reads Device->Wddm itself.
-    if (Device->FullWddm) { WddmGpuFencePaging(Device); WddmGpuFence(Device); LiverpoolFullReport(Device); }
+    if (Device->FullWddm) {
+        WddmGpuFencePaging(Device);
+        WddmGpuFence(Device);
+        LiverpoolFullReport(Device);
+        WddmLiverpoolFlipReport(Device);
+    }
 }
