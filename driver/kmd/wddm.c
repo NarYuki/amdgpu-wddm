@@ -6115,19 +6115,19 @@ static NTSTATUS Bc250WddmGetNodeMetadata(_In_ const HANDLE hAdapter, UINT NodeOr
         // pointed at a VMID) - section 2 of the design note chooses not to use one, which is this build's policy,
         // not something worth mis-declaring to dxgkrnl.
         pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
-        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"BC-250 SDMA0");
+        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"Copy");
     }
     else if (node == BC250_WDDM_NODE_COMPUTE)
     {
         // A compute-only engine. The enum has no compute type and an adapter has exactly one 3-D engine
         // (DXGK_ENGINE_TYPE remarks), so it is OTHER, which requires the FriendlyName.
         pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_OTHER;
-        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"BC-250 Compute0");
+        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"Compute");
     }
     else
     {
         pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;     // graphics, and compute when node 2 is closed
-        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"BC-250 GFX");
+        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"3D");
     }
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     pGetNodeMetadata->IoMmuSupported = FALSE;
