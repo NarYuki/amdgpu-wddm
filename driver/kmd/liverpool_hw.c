@@ -237,6 +237,15 @@ static void Teardown(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
     Hw->Reached = 0;
 }
 
+// This start ends its attempt alive and with nothing of it left running: the record goes at once, so that a
+// restart soon after is not taken for the aftermath of a hang.
+static void Abandon(_Inout_ LVP_HW* Hw)
+{
+    if (Hw->Recorded && !Hw->Confirmed) RecordClear();
+    Hw->Recorded = FALSE;
+    Hw->Level = 0;
+}
+
 void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
 {
     ULONG requested, arm, recordLevel = 0, recordArm = 0, zero = 0;
@@ -316,13 +325,13 @@ void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG
     if (Bar.QuadPart == 0 || BarBytes < LVP_MMIO_MIN_BYTES) {
         GuardLog("liverpool: stage: FAIL BAR5 0x%llX is %lu bytes, %lu needed", (ULONGLONG)Bar.QuadPart, BarBytes,
                  LVP_MMIO_MIN_BYTES);
-        hw->Level = 0;
+        Abandon(hw);
         return;
     }
     hw->Mmio = (volatile UCHAR*)MmMapIoSpaceEx(Bar, BarBytes, PAGE_READWRITE | PAGE_NOCACHE);
     if (hw->Mmio == NULL) {
         GuardLog("liverpool: stage: FAIL BAR5 not mapped");
-        hw->Level = 0;
+        Abandon(hw);
         return;
     }
     GuardLog("liverpool: stage: level %lu requested, BAR5 0x%llX mapped read/write, %lu bytes", hw->Level,
@@ -339,7 +348,7 @@ void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG
     }
     if (!NT_SUCCESS(status)) {
         Teardown(hw, FALSE);
-        hw->Level = 0;
+        Abandon(hw);
         GuardLog("liverpool: stage: everything taken down again, this start continues as stage 0");
         return;
     }
@@ -356,9 +365,7 @@ void LiverpoolStageStop(_Inout_ BC250_DEVICE* Device)
         Teardown(hw, FALSE);
         GuardLog("liverpool: stage: engines halted, GART as found, BAR5 unmapped");
     }
-    if (hw->Recorded && !hw->Confirmed) RecordClear();
-    hw->Recorded = FALSE;
-    hw->Level = 0;
+    Abandon(hw);
 }
 
 // DxgkDdiResetDevice: high IRQL, on the way to a bugcheck screen or to hibernation. Register writes only.
