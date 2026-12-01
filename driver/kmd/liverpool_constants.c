@@ -114,17 +114,10 @@ NTSTATUS LvpGfxConstantsInit(_Inout_ LVP_HW* Hw)
     Hw->Gb.McArbRamcfg = LvpRead(Hw, LVP_mmMC_ARB_RAMCFG);
     Hw->Gb.AddrConfig = LVP_GB_ADDR_CONFIG;
 
-    // Diagnostic (2026-12-02: 0x12011003 read back as 0x10000000 after the GFX soft reset): which fields take.
-    {
-        static const ULONG probe[] = { 0x00000003u, 0x00000070u, 0x00001000u, 0x00010000u, 0x02000000u, 0x12011003u };
-        ULONG back[RTL_NUMBER_OF(probe)];
-        for (i = 0; i < RTL_NUMBER_OF(probe); i++) {
-            LvpWrite(Hw, LVP_mmGB_ADDR_CONFIG, probe[i]);
-            back[i] = LvpRead(Hw, LVP_mmGB_ADDR_CONFIG);
-        }
-        GuardLog("liverpool: gfx: GB_ADDR_CONFIG probe: 3->0x%08X 70->0x%08X 1000->0x%08X 10000->0x%08X "
-                 "2000000->0x%08X 12011003->0x%08X", back[0], back[1], back[2], back[3], back[4], back[5]);
-    }
+    // Only PIPE_INTERLEAVE_SIZE (bits 6:4) and ROW_SIZE (bits 29:28) of GB_ADDR_CONFIG are writable on this chip;
+    // the rest reads 0 whatever is written (measured 2026-12-02: 0x12011003 reads back 0x10000000, 0x70 as 0x70,
+    // 0x3, 0x1000, 0x10000 and 0x2000000 as 0). The pipe, shader engine and bank fields are fixed in hardware, so
+    // the caps blob reports the golden value written (CapsAddrConfig), not the read-back.
     LvpWrite(Hw, LVP_mmGB_ADDR_CONFIG, Hw->Gb.AddrConfig);
     for (i = 0; i < LVP_TILE_MODES; i++) LvpWrite(Hw, LVP_mmGB_TILE_MODE0 + i, LvpTileMode[i]);
     for (i = 0; i < LVP_MACROTILE_MODES; i++)
@@ -210,14 +203,12 @@ NTSTATUS LvpGfxConstantsInit(_Inout_ LVP_HW* Hw)
         if (i != 7 && Hw->Gb.MacroTileMode[i] != LvpMacroTileMode[i]) bad++;
     }
     Hw->Gb.RasterConfig = LvpRead(Hw, LVP_mmPA_SC_RASTER_CONFIG);
-    GuardLog("liverpool: gfx: constants: GB_ADDR_CONFIG 0x%08X (was 0x%08X, HDP 0x%08X), MC_ARB_RAMCFG 0x%08X, "
-             "tile 4/14 0x%08X/0x%08X, %lu table entries differ, raster 0x%08X, RB mask 0x%X, CU masks 0x%03X 0x%03X, "
-             "VGT CAM %lu bad",
-             Hw->Gb.AddrConfig, Hw->Gb.LiveAddrConfig, Hw->Gb.HdpAddrConfig, Hw->Gb.McArbRamcfg, Hw->Gb.TileMode[4],
-             Hw->Gb.TileMode[14], bad, Hw->Gb.RasterConfig, Hw->Gb.RbMask, Hw->Gb.CuMask[0], Hw->Gb.CuMask[1], camBad);
-    if (Hw->Gb.AddrConfig != LVP_GB_ADDR_CONFIG)
-        GuardLog("liverpool: gfx: note, GB_ADDR_CONFIG reads 0x%08X after a write of 0x%08X", Hw->Gb.AddrConfig,
-                 LVP_GB_ADDR_CONFIG);
+    GuardLog("liverpool: gfx: constants: GB_ADDR_CONFIG 0x%08X (was 0x%08X, HDP 0x%08X), MC_ARB_RAMCFG 0x%08X",
+             Hw->Gb.AddrConfig, Hw->Gb.LiveAddrConfig, Hw->Gb.HdpAddrConfig, Hw->Gb.McArbRamcfg);
+    GuardLog("liverpool: gfx: constants: %lu table entries differ, raster 0x%08X, RB mask 0x%X, CU 0x%03X 0x%03X, CAM bad %lu",
+             bad, Hw->Gb.RasterConfig, Hw->Gb.RbMask, Hw->Gb.CuMask[0], Hw->Gb.CuMask[1], camBad);
+    Hw->Gb.CapsAddrConfig = LVP_GB_ADDR_CONFIG;
+    if ((Hw->Gb.AddrConfig & 0x30000070u) != (LVP_GB_ADDR_CONFIG & 0x30000070u)) bad++;
     if (bad != 0) {
         GuardLog("liverpool: gfx: FAIL the tiling configuration does not read back");
         return STATUS_DEVICE_HARDWARE_ERROR;

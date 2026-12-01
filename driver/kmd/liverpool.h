@@ -78,6 +78,8 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
                             ULONGLONG FenceMc, ULONG Seq);
 void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device);     // liverpool_wddm.c, from the interrupt DPC
 void LiverpoolFullTableDisarm(void);    // liverpool_hw.c: after a failed full-table start
+// liverpool_caps.c: the UMD caps blob (DXGKQAITYPE_UMDRIVERPRIVATE) of a Liverpool device, Bytes >= UMD_CAPS_BYTES.
+NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) PVOID Out, ULONG Bytes);
 // wddm.c's adapter reset on a Liverpool device (liverpool_wddm.c, gfx.c).
 BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value);
 BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);

@@ -277,7 +277,6 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
     GuardLog("liverpool: rlc: started, version %lu, RLC_CNTL 0x%08X RLC_GPM_STAT 0x%08X GRBM_STATUS 0x%08X",
              Hw->Fw[LVP_FW_RLC].Info.Version, LvpRead(Hw, LVP_mmRLC_CNTL), LvpRead(Hw, LVP_mmRLC_GPM_STAT),
              LvpRead(Hw, LVP_mmGRBM_STATUS));
-    GuardLog("liverpool: gfx: GB_ADDR_CONFIG with the RLC running 0x%08X", LvpRead(Hw, 0x263Eu));
     MeasureGpuClock(Hw);
     if (!(LvpRead(Hw, LVP_mmRLC_CNTL) & LVP_RLC_CNTL_ENABLE_F32)) {
         GuardLog("liverpool: rlc: FAIL the enable does not read back");
@@ -358,8 +357,7 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
         GuardLog("liverpool: gfx: FAIL ring test, the CP did not execute the packet");
         return STATUS_IO_TIMEOUT;
     }
-    GuardLog("liverpool: gfx: PASS ring test (the CP fetched its ring through the GART), GB_ADDR_CONFIG now 0x%08X",
-             LvpRead(Hw, 0x263Eu));
+    GuardLog("liverpool: gfx: PASS ring test (the CP fetched its ring through the GART)");
 
     // The fence: the CP writes memory through the GART, and raises the end-of-pipe interrupt.
     interruptsBefore = Hw->IhInterrupts;

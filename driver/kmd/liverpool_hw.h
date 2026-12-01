@@ -121,7 +121,7 @@ typedef struct _LVP_HW {
     // What level 4 programmed into the 3D engine and read back (liverpool_constants.c); the caps blob reports it.
     struct {
         BOOLEAN Valid;
-        ULONG AddrConfig, LiveAddrConfig, HdpAddrConfig, McArbRamcfg, RasterConfig, RbMask;
+        ULONG AddrConfig, CapsAddrConfig, LiveAddrConfig, HdpAddrConfig, McArbRamcfg, RasterConfig, RbMask;
         ULONG CuMask[LVP_MAX_SHADER_ENGINES];
         ULONG TileMode[LVP_TILE_MODES], MacroTileMode[LVP_MACROTILE_MODES];
     } Gb;

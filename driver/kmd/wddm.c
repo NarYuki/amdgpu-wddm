@@ -5968,6 +5968,12 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
             break;
         }
         if (QueryAdapterInfo->OutputDataSize < UMD_CAPS_BYTES) { status = STATUS_BUFFER_TOO_SMALL; break; }
+        // Liverpool: no PSP, no SMU; the blob comes from the chip as level 4 read it (liverpool_caps.c).
+        if (device->Liverpool) {
+            status = LiverpoolUmdCaps(device, QueryAdapterInfo->pOutputData, UMD_CAPS_BYTES);
+            if (NT_SUCCESS(status)) VramPatchCaps(device, QueryAdapterInfo->pOutputData, UMD_CAPS_BYTES);
+            break;
+        }
         status=PspReadFirmware(device,&firmware);
         if(!NT_SUCCESS(status))break;
         status=SmuReadFirmwareVersion(&device->Smu,&smuVersion);
