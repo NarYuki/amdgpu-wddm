@@ -242,8 +242,11 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device)
     GuardLog("liverpool: ih ring 0x%08X control 0x%08X rptr 0x%X wptr 0x%X", ihRing, ihControl, ihRptr, ihWptr);
     if (interrupt && !message && (ihRing & LVP_IH_RB_ENABLE) && (ihControl & LVP_IH_ENABLE_INTR)) {
         GuardLog("liverpool: the GPU interrupt controller is enabled on a line interrupt nobody acknowledges");
-        if (!LIVERPOOL_ALLOW_LINE_IH) return STATUS_DEVICE_HARDWARE_ERROR;
+#if LIVERPOOL_ALLOW_LINE_IH
         GuardLog("liverpool: started all the same, this image allows it");
+#else
+        return STATUS_DEVICE_HARDWARE_ERROR;
+#endif
     }
     return STATUS_SUCCESS;
 }

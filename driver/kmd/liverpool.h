@@ -10,11 +10,16 @@
 // is still checked: a Liverpool image starts PCI 1002:9923 and nothing else (LiverpoolStartDevice).
 #pragma once
 
+// A function and not a macro, so that a branch on it is not a constant conditional expression to a compiler that
+// warns about those; every compiler folds it all the same.
+static __inline BOOLEAN LiverpoolImage(void)
+{
 #if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
-#define LiverpoolImage() TRUE
+    return TRUE;
 #else
-#define LiverpoolImage() FALSE
+    return FALSE;
 #endif
+}
 
 #define LIVERPOOL_PCI_ID 0x99231002ul           // configuration dword 0: vendor 1002 low, device 9923 high
 
