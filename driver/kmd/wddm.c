@@ -2318,7 +2318,10 @@ static BOOLEAN WddmSubmitHardware(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WD
     if (InterlockedIncrement(&Wddm->HwSubmitted) <= BC250_WDDM_LOG_CALLS)
         GuardLog("wddm: fence %u on the gfx ring: sequence %u, vmid %u, root 0x%llX, va 0x%llX, %u bytes", FenceId,
                  seq, vmid, Context->RootPhysical, GpuVa, Bytes);
-    WddmGpuFence(Device);
+    // Liverpool: not from inside SubmitCommandVirtual. A job this short can already be done here, and its completion
+    // reported before dxgkrnl has the packet as submitted was lost (a second process's first job never completed
+    // for the runtime, 2026-12-02). The end-of-pipe interrupt's DPC reports it.
+    if (!Device->Liverpool) WddmGpuFence(Device);
     return TRUE;
 }
 
