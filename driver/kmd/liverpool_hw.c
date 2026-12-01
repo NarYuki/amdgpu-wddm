@@ -406,6 +406,13 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
     if (g_EntryFullTable &&
         NT_SUCCESS(IoOpenDeviceRegistryKey(Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_READ | KEY_WRITE, &key))) {
         ULONG inject = 0;
+        hw->InjectGfxHang = 0;
+        if (NT_SUCCESS(ReadValue(key, L"Ps4GpuInjectGfxHang", &inject))) {
+            DeleteValue(key, L"Ps4GpuInjectGfxHang");
+            (void)ZwFlushKey(key);
+            hw->InjectGfxHang = inject;
+            GuardLog("liverpool: stage: TEST injection armed: node 0 job %lu will hang on the CP (value deleted)", inject);
+        }
         if (NT_SUCCESS(ReadValue(key, L"Ps4GpuInjectPagingHang", &inject))) {
             DeleteValue(key, L"Ps4GpuInjectPagingHang");
             (void)ZwFlushKey(key);

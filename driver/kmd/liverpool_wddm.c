@@ -290,7 +290,23 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
     }
     seq = hw->Node0Seq + 1;
     if (seq == 0) seq = 1;
-    n = LvpEmitVmFlush(packet, LVP_NODE0_VMID, RootPhysical);
+    n = 0;
+    // Test only: WAIT_REG_MEM (PM4 0x3C, ME, memory, "equal") on a fence dword for a value never written: the CP
+    // stops here for good, the TDR comes, and LiverpoolNode0Recover has to restart the GFX block.
+    if (hw->InjectGfxHang != 0 && seq == hw->InjectGfxHang) {
+        const ULONGLONG wait = hw->Node0Fence.Gpu + 0x800;
+        ((volatile ULONG*)hw->Node0Fence.Va)[0x200] = 0;
+        packet[n++] = LvpPacket3(0x3C, 5);
+        packet[n++] = 3u | (1u << 4);
+        packet[n++] = (ULONG)wait & 0xFFFFFFFCu;
+        packet[n++] = (ULONG)(wait >> 32) & 0xFFFFu;
+        packet[n++] = 0xDEAD6FC0u;
+        packet[n++] = 0xFFFFFFFFu;
+        packet[n++] = 4;
+        GuardLog("liverpool: node0: TEST job %lu: the CP now waits for 0x%llX = 0xDEAD6FC0, which never comes", seq, wait);
+        hw->InjectGfxHang = 0;
+    }
+    n += LvpEmitVmFlush(packet + n, LVP_NODE0_VMID, RootPhysical);
     n += LvpEmitIb(packet + n, Va, Bytes / 4, LVP_NODE0_VMID);
     n += LvpEmitFence(packet + n, hw->Node0Fence.Gpu, seq, TRUE);
     if (!LvpRingSubmit(hw, &hw->Gfx, packet, n)) {

@@ -156,6 +156,7 @@ typedef struct _LVP_HW {
     ULONG Node0Seq;                 // the last sequence on the ring
     ULONGLONG Node0Root;            // the page directory VMID 1 points at (physical, as GMC v7 takes it)
     volatile LONG Node0Jobs, Node0Busy, Node0Resets;
+    ULONG InjectGfxHang;            // test only: the node 0 job number whose CP waits forever, 0 = none
 } LVP_HW;
 
 void LvpWddmRelease(_Inout_ LVP_HW* Hw);   // liverpool_wddm.c: after SDMA is halted (Teardown)
