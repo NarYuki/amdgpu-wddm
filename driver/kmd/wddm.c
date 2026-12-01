@@ -6438,6 +6438,9 @@ static NTSTATUS Bc250WddmGetStandardAllocationDriverData(_In_ const HANDLE hAdap
     request.Fill = pData->pAllocationPrivateDriverData != NULL;
     request.Bytes = request.Fill ? pData->AllocationPrivateDriverDataSize : 0;
     request.OsBuild = wddm != NULL ? wddm->OsBuildNumber : 0;
+    // Liverpool (liverpool.h): the shadow in local memory, where the CPU present (WddmPresentBlit) can read it as one
+    // contiguous VRAM range; the 24H2 aperture placement exists for the GPU present, which this device does not use.
+    if (wddm != NULL && wddm->Device != NULL && wddm->Device->Liverpool) request.OsBuild = 0;
     request.StagingAperture = wddm != NULL && wddm->GpuPresentGate && g_ApertureOffered;
     request.ResourceFill = pData->pResourcePrivateDriverData != NULL;
     request.ResourceBytes = request.ResourceFill ? pData->ResourcePrivateDriverDataSize : 0;
