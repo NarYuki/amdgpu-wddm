@@ -32,7 +32,7 @@ volatile ULONGLONG* LvpOwnedVram(_In_ LVP_HW* Hw, ULONG Offset, _Out_ ULONGLONG*
     return (volatile ULONGLONG*)((PUCHAR)Hw->GartTable + Offset);
 }
 
-NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
+static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
 {
     volatile ULONGLONG *directory, *table;
     ULONGLONG directoryMc, tableMc;
@@ -52,29 +52,36 @@ NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
     directory = LvpOwnedVram(Hw, LVP_VM_TEST_DIRECTORY, &directoryMc);
     table = LvpOwnedVram(Hw, LVP_VM_TEST_TABLE, &tableMc);
     for (i = 0; i < 512; i++) { directory[i] = 0; table[i] = 0; }
-    directory[LvpVmDirectoryIndex(LVP_VM_TEST_IB_VA)] = LvpPde(tableMc);
+    directory[LvpVmDirectoryIndex(LVP_VM_TEST_IB_VA)] =
+        Variant == 2 ? LvpPde(tableMc - Hw->VramMc + Hw->VramCpu) : LvpPde(tableMc);
     table[LvpVmTableIndex(LVP_VM_TEST_IB_VA)] = LvpPte((ULONGLONG)ib.Pa.QuadPart, LVP_PTE_FLAGS_SYSTEM);
     table[LvpVmTableIndex(LVP_VM_TEST_DATA_VA)] = LvpPte((ULONGLONG)data.Pa.QuadPart, LVP_PTE_FLAGS_SYSTEM);
     KeMemoryBarrier();
 
     // gmc_v7_0_gart_enable, "enable context1-15", for VMID 1.
+    if (!Hw->VmSaved) {
     Hw->SavedContext1Cntl = LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL);
     Hw->SavedContext1Cntl2 = LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL2);
     Hw->SavedContext1Start = LvpRead(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR);
     Hw->SavedContext1End = LvpRead(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR);
     Hw->SavedContext1Base = LvpRead(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID);
     Hw->SavedContext1Fault = LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR);
-    Hw->VmSaved = TRUE;
+    }
+    GuardLog("liverpool: vm: variant %lu", Variant);
+    if (!Hw->VmSaved) {
     GuardLog("liverpool: vm: found context1 cntl 0x%08X cntl2 0x%08X range 0x%08X..0x%08X base 0x%08X fault default 0x%08X",
              Hw->SavedContext1Cntl, Hw->SavedContext1Cntl2, Hw->SavedContext1Start, Hw->SavedContext1End,
              Hw->SavedContext1Base, Hw->SavedContext1Fault);
+    Hw->VmSaved = TRUE;
+    }
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR, 0);
-    LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, LVP_VM_TEST_PAGES - 1);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, Variant == 0 ? 511 : LVP_VM_TEST_PAGES - 1);
+    if (Variant == 0) directoryMc = tableMc;        // flat: the table itself is the context's page table
     LvpWrite(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID, (ULONG)(directoryMc >> 12));
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR, (ULONG)((ULONGLONG)Hw->Dummy.Pa.QuadPart >> 12));
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, 4);
     cntl = Hw->SavedContext1Cntl | LVP_VM_CONTEXT_ENABLE | LVP_VM_CONTEXT1_FAULT_ENABLE_DEFAULTS;
-    cntl = (cntl & ~LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_MASK) | (1u << LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_SHIFT);
+    cntl = (cntl & ~LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_MASK) | ((Variant == 0 ? 0u : 1u) << LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_SHIFT);
     cntl &= ~LVP_VM_CONTEXT_PAGE_TABLE_BLOCK_SIZE_MASK;     // block size 9
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL, cntl);
     LvpGartFlush(Hw, LVP_VM_TEST_VMID);
@@ -137,6 +144,24 @@ done:
     if (!NT_SUCCESS(status) && Hw->GfxRunning) LvpGfxStop(Hw, FALSE);
     LvpMemFree(&ib);
     LvpMemFree(&data);
+    return status;
+}
+
+NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
+{
+    // Diagnostic: flat table, two levels with a physical table pointer, two levels with an MC table pointer.
+    NTSTATUS status = STATUS_UNSUCCESSFUL, one;
+    ULONG variant;
+    for (variant = 0; variant < 3; variant++) {
+        if (!Hw->GfxRunning) {
+            LvpGfxStop(Hw, FALSE);
+            one = LvpGfxStart(Hw);
+            if (!NT_SUCCESS(one)) return one;
+        }
+        one = VmRun(Hw, variant);
+        GuardLog("liverpool: vm: variant %lu result 0x%08X", variant, (ULONG)one);
+        if (NT_SUCCESS(one)) status = one;
+    }
     return status;
 }
 
