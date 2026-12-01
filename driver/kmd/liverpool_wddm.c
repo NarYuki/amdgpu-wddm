@@ -257,6 +257,64 @@ BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device)
     return NT_SUCCESS(status) && hw->SdmaRunning;
 }
 
+// ---- the frame copy on SDMA1 (wddm.c, flip by copy and the present blit) -------------------------------------------
+//
+// A CPU read of VRAM runs at about 3 MB/s on this console (a 1920x1080 frame took 2.7 s, 2026-12-02 03:33), so the
+// copies that put DWM's frame on the firmware scan-out go to SDMA1: idle since level 5 (the paging node is SDMA0),
+// tested by its ring test and by level 7's copy. Linear COPY packets of MC addresses in VMID 0 (the system aperture
+// covers VRAM), then a fence in the write-back page, polled for at most LVP_FRAME_COPY_POLL_US. PASSIVE_LEVEL, one
+// caller at a time (the callers serialize). A fence that does not come closes the path for the rest of the start:
+// the callers fall back to the CPU, nothing is submitted to SDMA1 again.
+#define LVP_FRAME_COPY_CHUNK    0x100000u
+#define LVP_FRAME_COPY_POLL_US  200000u
+static volatile LONG g_FrameCopyClosed, g_FrameCopySeq, g_FrameCopies, g_FrameCopyMaxUs;
+static FAST_MUTEX g_FrameCopyMutex;
+static volatile LONG g_FrameCopyMutexReady;
+
+BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes)
+{
+    LVP_HW* hw = Hw(Device);
+    ULONG packet[16u * 7u + 16u], n = 0, done, waited, seq;
+    BOOLEAN ok = FALSE;
+    LARGE_INTEGER tick;
+
+    if (hw == NULL || hw->Mmio == NULL || !hw->SdmaRunning || g_FrameCopyClosed || Bytes == 0 ||
+        Bytes > 16u * LVP_FRAME_COPY_CHUNK || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    if (InterlockedCompareExchange(&g_FrameCopyMutexReady, 1, 0) == 0) ExInitializeFastMutex(&g_FrameCopyMutex);
+    ExAcquireFastMutex(&g_FrameCopyMutex);
+    if (g_FrameCopyClosed) goto out;
+    for (done = 0; done < Bytes; done += LVP_FRAME_COPY_CHUNK) {
+        const ULONG piece = Bytes - done < LVP_FRAME_COPY_CHUNK ? Bytes - done : LVP_FRAME_COPY_CHUNK;
+        n += LvpEmitSdmaCopy(packet + n, SourceMc + done, DestinationMc + done, piece);
+    }
+    seq = (ULONG)InterlockedIncrement(&g_FrameCopySeq) | 0x40000000u;
+    hw->WbData[LVP_WB_SDMA1_FENCE] = 0;
+    KeMemoryBarrier();
+    n += LvpEmitSdmaFence(packet + n, hw->Wb.Gpu + LVP_WB_SDMA1_FENCE * 4, seq);
+    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) goto out;
+    tick.QuadPart = -2500;      // 250 us
+    for (waited = 0; waited < LVP_FRAME_COPY_POLL_US && hw->WbData[LVP_WB_SDMA1_FENCE] != seq; waited += 250)
+        KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    ok = hw->WbData[LVP_WB_SDMA1_FENCE] == seq;
+    if (!ok) {
+        InterlockedExchange(&g_FrameCopyClosed, 1);
+        GuardLog("liverpool: frame copy: FAIL no fence after %lu us (0x%X, want 0x%X), rptr 0x%X status 0x%08X: SDMA1 "
+                 "closed for this start", waited, hw->WbData[LVP_WB_SDMA1_FENCE], seq,
+                 LvpRead(hw, LVP_mmSDMA0_GFX_RB_RPTR + LVP_SDMA1_REGISTER_OFFSET),
+                 LvpRead(hw, LVP_mmSDMA0_STATUS_REG + LVP_SDMA1_REGISTER_OFFSET));
+    } else {
+        const LONG copies = InterlockedIncrement(&g_FrameCopies);
+        if ((LONG)waited > g_FrameCopyMaxUs) InterlockedExchange(&g_FrameCopyMaxUs, (LONG)waited);
+        if (copies <= 3)
+            GuardLog("liverpool: frame copy %ld: 0x%llX -> 0x%llX, %lu bytes, fence after <= %lu us", copies, SourceMc,
+                     DestinationMc, Bytes, waited);
+    }
+out:
+    ExReleaseFastMutex(&g_FrameCopyMutex);
+    return ok;
+}
+
 // ---- node 0: the GFX ring ---------------------------------------------------------------------------------------
 //
 // One job: the directory of its process into VMID 1 and a TLB invalidate (gfx_v7_0_ring_emit_vm_flush), the IB in

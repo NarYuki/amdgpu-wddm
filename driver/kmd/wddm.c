@@ -9980,6 +9980,7 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
     BOOLEAN probed = FALSE;                        // BD-289: the lab flavour's probe holds this present's source
     PVOID destinationMap = NULL;
     BOOLEAN destinationPrimary = FALSE, destinationRedFirst = FALSE;
+    ULONGLONG destinationFirst = 0;     // Liverpool: the destination's physical start, for the SDMA1 copy
     UINT dstPitch = post->Pitch, dstWidth = DisplaySourceWidth(device), dstHeight = DisplaySourceHeight(device);
 
 
@@ -10135,6 +10136,7 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
             return;
         }
         dst = (UCHAR*)destinationMap;
+        destinationFirst = dstFirst;
         dstLength = (SIZE_T)d->Size;
         dstPitch = d->Pitch; dstWidth = d->Width; dstHeight = d->Height;
         destinationRedFirst = WddmRedFirst(d->Format);
@@ -10208,6 +10210,38 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
     }
     dx = Present->SrcRect.left - Present->DstRect.left;
     dy = Present->SrcRect.top - Present->DstRect.top;
+    // Liverpool: a CPU read of VRAM runs at about 3 MB/s, so a full-screen blit by CPU took 2.7 s inside
+    // SubmitCommandVirtual and the scheduler timed the node out (2026-12-02 03:33). With the source and the
+    // destination in the same layout, the rows the rectangles cover go to SDMA1 as one linear copy (whole rows: DWM's
+    // source is its whole frame), and to the firmware scan-out too when the destination is the primary.
+    if (device->Liverpool && device->FullWddm && !toFlip && destinationMap != NULL && destinationFirst != 0 &&
+        dx == 0 && dy == 0 && count != 0 && dstPitch == alloc->Pitch &&
+        WddmRedFirst(alloc->Format) == destinationRedFirst)
+    {
+        const ULONGLONG vram = (ULONGLONG)device->VramPhysical.QuadPart, mc = device->VramMcBase;
+        LONG top = (LONG)dstHeight, bottom = 0;
+        for (i = 0; i < count; i++) {
+            LONG t = rects[i].top > Present->DstRect.top ? rects[i].top : Present->DstRect.top;
+            LONG b = rects[i].bottom < Present->DstRect.bottom ? rects[i].bottom : Present->DstRect.bottom;
+            if (t < 0) t = 0;
+            if (b > (LONG)dstHeight) b = (LONG)dstHeight;
+            if (b > (LONG)alloc->Height) b = (LONG)alloc->Height;
+            if (b <= t) continue;
+            if (t < top) top = t;
+            if (b > bottom) bottom = b;
+        }
+        if (bottom > top) {
+            const ULONG offset = (ULONG)top * dstPitch, bytes = (ULONG)(bottom - top) * dstPitch;
+            BOOLEAN ok = (ULONGLONG)offset + bytes <= alloc->Size && (ULONGLONG)offset + bytes <= dstLength &&
+                         LiverpoolFrameCopy(device, first - vram + mc + offset, destinationFirst - vram + mc + offset, bytes);
+            if (ok && destinationPrimary && !WddmRedFirst(alloc->Format) && post->Pitch == dstPitch &&
+                (ULONGLONG)post->PhysicAddress.QuadPart >= vram && bottom <= (LONG)post->Height)
+                ok = LiverpoolFrameCopy(device, first - vram + mc + offset,
+                                        (ULONGLONG)post->PhysicAddress.QuadPart - vram + mc + offset, bytes);
+            else if (ok && destinationPrimary) ok = FALSE;      // the mirror needs the CPU path
+            if (ok) { rows = (UINT)(bottom - top); count = 0; }
+        } else count = 0;
+    }
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
     // BD-289 diagnostic, not a fix: a source that is no longer mapped is not read, so that the lab keeps the
     // probe's log lines instead of the 0x0A of 2026-11-02.
@@ -10397,6 +10431,15 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
         InterlockedIncrement(&g_LvpFlipCopySkips);
         goto out;
     }
+    // SDMA1 when the rows line up (same pitch, same byte order); the CPU only as the fallback (about 3 MB/s).
+    if (!swap && pitch == post->Pitch && bytes <= 0xFFFFFFFFull &&
+        (ULONGLONG)post->PhysicAddress.QuadPart >= (ULONGLONG)device->VramPhysical.QuadPart &&
+        LiverpoolFrameCopy(device, (ULONGLONG)card,
+                           (ULONGLONG)post->PhysicAddress.QuadPart - (ULONGLONG)device->VramPhysical.QuadPart + device->VramMcBase,
+                           (ULONG)bytes)) {
+        y = rows;
+        goto copied;
+    }
     at.QuadPart = (LONGLONG)physical;
     map = (const UCHAR*)VramMapCpuRange(device, at, bytes, PAGE_READONLY);
     if (map == NULL) { InterlockedIncrement(&g_LvpFlipCopySkips); goto out; }
@@ -10406,6 +10449,7 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
         WddmCopyColorRow(framebuffer + to, map + (SIZE_T)y * pitch, (SIZE_T)post->Width * 4, swap);
     }
     MmUnmapIoSpace((PVOID)map, bytes);
+copied:
     {
         const LONG ms = (LONG)((KeQueryInterruptTime() - start) / 10000ull);
         const LONG n = InterlockedIncrement(&g_LvpFlipCopies);

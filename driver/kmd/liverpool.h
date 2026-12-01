@@ -104,4 +104,6 @@ NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) P
 // wddm.c's adapter reset on a Liverpool device (liverpool_wddm.c, gfx.c).
 BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value);
 BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);
+// A VRAM-to-VRAM copy of MC addresses on SDMA1, waited for (PASSIVE_LEVEL). FALSE: not done, copy by CPU.
+BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes);
 BOOLEAN GfxLiverpoolPagingRecover(_Inout_ BC250_DEVICE* Device);     // gfx.c: SDMA reset when node 1 did not retire
