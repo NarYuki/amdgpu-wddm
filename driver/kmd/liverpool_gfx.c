@@ -5,9 +5,8 @@
 // gfx_v7_0_cp_gfx_resume, gfx_v7_0_cp_gfx_start, gfx_v7_0_ring_test_ring), and gfx_v7_0_ring_emit_fence_gfx for
 // the interrupt test. What is left out, and why:
 //
-//   - gfx_v7_0_constants_init, apart from the GRBM read timeout. It programs the 3D engine (tiling tables, render
-//     backends, shader memory, the Liverpool VGT CAM) for rendering, which is stage 2, and one of its writes is
-//     DMIF_ADDR_CALC, a display register. The CP and the RLC do not depend on it.
+//   - gfx_v7_0_constants_init is liverpool_constants.c (called after the soft reset, before the RLC), without
+//     DMIF_ADDR_CALC (a display register) and HDP_ADDR_CONFIG.
 //   - The compute micro engines. They are halted (gfx_v7_0_cp_compute_enable(false)) and stay halted; their
 //     microcode, the MEC HPD buffers and the compute queues are stage 2.
 //   - Power gating and clock gating (gfx_v7_0_init_pg, the CGCG/MGCG enables). Linux has them off for this chip
@@ -269,6 +268,10 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
     GuardLog("liverpool: gfx: soft reset done, GRBM_STATUS 0x%08X 0x%08X SRBM_STATUS 0x%08X CP_STAT 0x%08X",
              LvpRead(Hw, LVP_mmGRBM_STATUS), LvpRead(Hw, LVP_mmGRBM_STATUS2), LvpRead(Hw, LVP_mmSRBM_STATUS),
              LvpRead(Hw, LVP_mmCP_STAT));
+
+    // gfx_v7_0_hw_init: the 3D engine's constants come before the RLC and the CP.
+    status = LvpGfxConstantsInit(Hw);
+    if (!NT_SUCCESS(status)) return status;
 
     RlcResume(Hw);
     GuardLog("liverpool: rlc: started, version %lu, RLC_CNTL 0x%08X RLC_GPM_STAT 0x%08X GRBM_STATUS 0x%08X",

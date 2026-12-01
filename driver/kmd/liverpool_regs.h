@@ -229,6 +229,9 @@
 #define LVP_MAX_SHADER_ENGINES                          2
 #define LVP_MAX_SH_PER_SE                               1
 #define LVP_MAX_HW_CONTEXTS                             8
+#define LVP_MAX_CU_PER_SH                               10      // fuse mask width; 9 are expected active
+#define LVP_TILE_MODES                                  32
+#define LVP_MACROTILE_MODES                             16
 #define LVP_RASTER_CONFIG                               0x2A00161Au     // gfx_v7_0_get_csb_buffer, CHIP_LIVERPOOL
 #define LVP_RASTER_CONFIG_1                             0x00000000u
 

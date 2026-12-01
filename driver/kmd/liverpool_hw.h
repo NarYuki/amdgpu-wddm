@@ -118,6 +118,13 @@ typedef struct _LVP_HW {
     volatile ULONG* WbData;
     LVP_RING Gfx;
     BOOLEAN RlcTouched, CpTouched, GfxRunning;
+    // What level 4 programmed into the 3D engine and read back (liverpool_constants.c); the caps blob reports it.
+    struct {
+        BOOLEAN Valid;
+        ULONG AddrConfig, LiveAddrConfig, HdpAddrConfig, McArbRamcfg, RasterConfig, RbMask;
+        ULONG CuMask[LVP_MAX_SHADER_ENGINES];
+        ULONG TileMode[LVP_TILE_MODES], MacroTileMode[LVP_MACROTILE_MODES];
+    } Gb;
     ULONG FenceSequence;
     // The interrupt test of level 4 that could not be decided inside StartDevice (liverpool_gfx.c).
     BOOLEAN DeferredPending;
@@ -185,6 +192,7 @@ void LvpUcodeWrite(_In_ LVP_HW* Hw, _In_ const LVP_FW* Fw, ULONG AddrReg, ULONG 
 
 // ---- liverpool_gfx.c -------------------------------------------------------------------------------------------
 NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw);                   // level 4
+NTSTATUS LvpGfxConstantsInit(_Inout_ LVP_HW* Hw);           // liverpool_constants.c, part of level 4
 void LvpGfxStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
 void LvpGfxDeferredTest(_Inout_ LVP_HW* Hw);                // from the present path, PASSIVE_LEVEL
 
