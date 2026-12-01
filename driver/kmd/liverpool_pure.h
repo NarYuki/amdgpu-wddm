@@ -382,6 +382,19 @@ static __inline int LvpFwParse(const unsigned char* Data, LVP_U32 Bytes, LVP_U32
 // What a start does with the level the registry asks for, given the durable record of an earlier attempt
 // (liverpool_hw.c says where both live). The record holds the level that was being tried and the arm value it was
 // tried under; set-stage.cmd writes a new arm value, which is how the owner asks for another attempt.
+// ---- the scan-out as the display engine has it (liverpool.c LiverpoolProbe) -----------------------------------
+// When dxgkrnl hands over no POST display, the driver inherits what the hardware shows, if it is a plain running
+// one: CRTC master enable (CRTC_CONTROL bit 0), not blanked (CRTC_BLANK_CONTROL CRTC_BLANK_DATA_EN, bit 8), primary
+// surface on (GRPH_ENABLE bit 0), 32 bits a pixel (GRPH_CONTROL GRPH_DEPTH 2), a sane size, inside VRAM (Cpu != 0).
+// Returns the pitch in bytes, 0 when the scan-out is not one to inherit.
+static __inline LVP_U32 LvpScanoutPitch(LVP_U32 Crtc, LVP_U32 Blank, LVP_U32 Enable, LVP_U32 Control, LVP_U32 PitchPixels,
+                                        LVP_U32 Width, LVP_U32 Height, unsigned long long Cpu)
+{
+    if (!(Crtc & 1u) || (Blank & 0x100u) || !(Enable & 1u) || (Control & 3u) != 2u || Cpu == 0) return 0;
+    if (Width < 640 || Height < 480 || Width > 4096 || Height > 4096 || PitchPixels < Width) return 0;
+    return PitchPixels * 4u;
+}
+
 #define LVP_STAGE_MAX 7u
 #define LVP_STAGE_FULL_TABLE 8u         // the level that asks for the full WDDM table instead of a bring-up level
 #define LVP_RECORD_HANDLED 0x100u       // in the record's level: a later start has already answered this attempt

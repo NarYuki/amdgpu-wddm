@@ -197,7 +197,7 @@ static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* 
 // surface dxgkrnl handed over, and can the GPU interrupt this driver. Only the last one can refuse the start.
 // A probe that cannot find or map BAR5 says so and refuses nothing: the display path needs no register.
 static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Bar, _Out_ ULONG* BarBytes,
-                               _Out_ BOOLEAN* Message)
+                               _Out_ BOOLEAN* Message, _Out_ DXGK_DISPLAY_INFORMATION* Scanout)
 {
     PHYSICAL_ADDRESS bar;
     const UCHAR* mmio;
@@ -209,6 +209,7 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS
 
     Bar->QuadPart = 0;
     *BarBytes = 0;
+    RtlZeroMemory(Scanout, sizeof(*Scanout));
     interrupt = ProbeInterrupt(Device, &message);
     *Message = interrupt && message;
     status = ProbeFindBar(Device, &bar, BarBytes);
@@ -258,6 +259,16 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS
              expected == (ULONGLONG)Device->Post.PhysicAddress.QuadPart ? "the POST framebuffer is on screen"
                                                                          : "NOT the POST framebuffer");
     GuardLog("liverpool: ih ring 0x%08X control 0x%08X rptr 0x%X wptr 0x%X", ihRing, ihControl, ihRptr, ihWptr);
+    // What the hardware scans out, as a POST display: the CRTC runs unblanked, the primary surface is on, 32 bits a
+    // pixel (GRPH_DEPTH 2), inside VRAM. Read only; liverpool.c uses it when dxgkrnl hands over no POST display.
+    if (LvpScanoutPitch(crtc, blank, enable, control, pitch, xEnd, yEnd, expected) != 0) {
+        Scanout->Width = xEnd;
+        Scanout->Height = yEnd;
+        Scanout->Pitch = LvpScanoutPitch(crtc, blank, enable, control, pitch, xEnd, yEnd, expected);
+        Scanout->ColorFormat = D3DDDIFMT_X8R8G8B8;
+        Scanout->PhysicAddress.QuadPart = (LONGLONG)expected;
+        Scanout->TargetId = BC250_CHILD_UID;
+    }
     if (interrupt && !message && (ihRing & LVP_IH_RB_ENABLE) && (ihControl & LVP_IH_ENABLE_INTR)) {
         GuardLog("liverpool: the GPU interrupt controller is enabled on a line interrupt nobody acknowledges");
 #if LIVERPOOL_ALLOW_LINE_IH
@@ -337,7 +348,8 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     ULONG pci = 0, bytes = 0, barBytes = 0;
     PHYSICAL_ADDRESS bar;
     BOOLEAN message = FALSE;
-    NTSTATUS status;
+    DXGK_DISPLAY_INFORMATION scanout;
+    NTSTATUS status, probeStatus;
 
     // The durable state first, as on the BC-250: nothing below may run on an unpublished generation (pnp.c).
     status = DriverStateActivateDevice(Device->PhysicalDeviceObject);
@@ -423,6 +435,19 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     GuardLog("post display acquired status 0x%08X %ux%u pitch %u format %u address %llX target %u", status,
              Device->Post.Width, Device->Post.Height, Device->Post.Pitch, (ULONG)Device->Post.ColorFormat,
              (ULONGLONG)Device->Post.PhysicAddress.QuadPart, Device->Post.TargetId);
+    // The read-only look at the display engine first: it also says what is on screen when dxgkrnl has no POST
+    // display to hand over (after a full-table run, or any owner that did not hand it back).
+    GuardStartStep(L"LiverpoolProbe");
+    probeStatus = LiverpoolProbe(Device, &bar, &barBytes, &message, &scanout);
+    if (Device->Post.Width == 0 || Device->Post.Height == 0 || Device->Post.PhysicAddress.QuadPart == 0) {
+        if (scanout.Width != 0) {
+            Device->Post = scanout;
+            status = STATUS_SUCCESS;
+            GuardLog("liverpool: no POST display from dxgkrnl; the hardware scans out %lux%lu pitch %lu at 0x%llX: "
+                     "inherited from the display engine", scanout.Width, scanout.Height, scanout.Pitch,
+                     (ULONGLONG)scanout.PhysicAddress.QuadPart);
+        } else GuardLog("liverpool: no POST display from dxgkrnl, and the display engine scans out nothing usable");
+    }
     Device->DisplayStart = Bc250DisplayStartClassify(status, Device->Post.Width, Device->Post.Height,
                                                      Device->Post.Pitch, (ULONGLONG)Device->Post.PhysicAddress.QuadPart);
     GuardStartDisplay(Device->DisplayStart);
@@ -443,8 +468,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
              (ULONGLONG)Device->FramebufferLength);
     GuardStage(StageStartFramebufferMapped);
 
-    GuardStartStep(L"LiverpoolProbe");
-    status = LiverpoolProbe(Device, &bar, &barBytes, &message);
+    status = probeStatus;
     if (!NT_SUCCESS(status)) goto failed;
 
     // The one mode: the POST geometry with unspecified frequencies, the display-only form (FullWddm is FALSE, so
@@ -525,7 +549,10 @@ NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
 // device) continues on the framebuffer the firmware set up, which is still what the CRTC scans out.
 NTSTATUS LiverpoolStopAndRelease(_Inout_ BC250_DEVICE* Device, _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo)
 {
-    const BOOLEAN inherited = Device->Started && Device->DisplayStart == BC250_DISPLAY_START_INHERITED;
+    // Whatever table ran (display-only or full), the firmware's scan-out was never moved: hand it back whenever this
+    // start knew it, so that the next owner (and this driver's next start) gets a POST display from dxgkrnl.
+    const BOOLEAN inherited = Device->DisplayStart == BC250_DISPLAY_START_INHERITED && Device->Post.Width != 0 &&
+                              Device->Post.PhysicAddress.QuadPart != 0;
 
     RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
     GuardLog("liverpool: post-display release, started %u", (UINT)Device->Started);
