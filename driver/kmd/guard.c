@@ -208,7 +208,9 @@ static LONG g_SettingReadFailures;
 
 ULONG GuardReadSetting(_In_z_ PCWSTR Name, ULONG Default)
 {
-    ULONG value=0;NTSTATUS status=DriverStateNumber(L"",Name,TRUE,&value);
+    ULONG value=0;NTSTATUS status;
+    if(LiverpoolImage() && LiverpoolSetting(Name,&value))return value;     // liverpool.c: the registry is not asked
+    status=DriverStateNumber(L"",Name,TRUE,&value);
     if(NT_SUCCESS(status))return value;
     if(status==STATUS_OBJECT_NAME_NOT_FOUND)return Default;
     if(InterlockedIncrement(&g_SettingReadFailures)<=BC250_SETTING_FAILURE_LINES)
@@ -837,6 +839,7 @@ void GuardLog(_In_z_ const char* Format, ...)
     va_end(arguments);
 
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "bc250kmd: %s\n", line);
+    if (LiverpoolImage()) LiverpoolSerialLog(line);     // the console UART, the only place an early failure shows
 
     // The ring needs a spin lock and therefore DISPATCH_LEVEL or below. Nothing in this driver logs from higher:
     // the interrupt routine, the DxgkCbSynchronizeExecution routine and the bugcheck display path are all silent

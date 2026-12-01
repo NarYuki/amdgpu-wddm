@@ -703,6 +703,7 @@ NTSTATUS Bc250Escape(_In_ const HANDLE hAdapter, _In_ const DXGKARG_ESCAPE* Esca
 
     Bc250EscapeCommandsUnique();
 
+    if (device->Liverpool) return STATUS_NOT_SUPPORTED;     // every escape is a BC-250 diagnostic or control
     if (Escape->PrivateDriverDataSize >= 8 && data != NULL && data->Magic == BC250_ESCAPE_MAGIC &&
         data->Command == BC250_HIP_JOURNAL_COMMAND)
         return HipJournalEscape(device, Escape);
@@ -2056,7 +2057,7 @@ NTSTATUS Bc250CommitVidPn(_In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITV
             Commit->Flags.PathPowerTransition,Commit->Flags.PathPoweredOff);
     // Outside the start-health mutex: the audio endpoint follows the monitor's power (DPMS off is an unplug for
     // audio, as Linux's az_disable), and takes only its own leaf lock (dpaudio.c).
-    if (NT_SUCCESS(status) && Commit->Flags.PathPowerTransition)
+    if (NT_SUCCESS(status) && Commit->Flags.PathPowerTransition && !device->Liverpool)
         DpAudioPathPower(device,(BOOLEAN)!Commit->Flags.PathPoweredOff);
     return status;
 }
@@ -2232,6 +2233,7 @@ NTSTATUS Bc250PresentDisplayOnly(_In_ const HANDLE hAdapter, _In_ const DXGKARG_
     g_Presents++;
 
     if (!device->PresentSeen) { device->PresentSeen = TRUE; GuardStage(StageFirstPresentDone); }
+    if (device->Liverpool) LiverpoolPresented(device);
     return STATUS_SUCCESS;
 }
 
@@ -2263,12 +2265,15 @@ NTSTATUS Bc250SystemDisplayEnable(_In_ const PVOID MiniportDeviceContext, _In_ c
     // BD-179: the system display is a distinct owner. A bugcheck during StartDevice
     // must be able to show its validated handoff surface without an OS TRUE.
     InterlockedExchange(&device->StartVisibilityPending,0);
+    // Liverpool: the firmware surface never stopped being the scan-out, so there is nothing to restore.
+    if (!device->Liverpool) {
     DcnCursorOffQuiet(device);      // no pointer over the bugcheck screen
     // The serialized restore entry stays as on main: this callback is one of the OS's
     // serialized bugcheck/reset entries and must not take the normal writer protocol.
     status=DcnRestorePostDisplaySerialized(device);
     if (!NT_SUCCESS(status)) return status;
     if (!runtime) ModesetRestoreQuiet(device);
+    }
     // BD-247: the OS draws the bugcheck screen in the desktop's orientation, so a rotated path reports its logical
     // size and SystemDisplayWrite turns each block onto the unrotated firmware surface.
     Bc250RotationLogicalSize(Bc250RotationAngle((ULONG)device->Rotation, TRUE), post->Width, post->Height, Width, Height);

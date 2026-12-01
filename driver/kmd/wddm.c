@@ -1221,7 +1221,8 @@ BOOLEAN WddmGateOpen(void)
     // BD-185: DriverEntry runs before the state is Ready, so the one-shot consume (which writes 0 back for
     // value 1) fails here. Read the cached value that DriverStateInit captured, and defer the consume to
     // StartDevice where the state is Ready (WddmGateConsume, called after DriverStateActivateDevice).
-    ULONG gate = DriverStateEntryFullWddm();
+    // Liverpool (liverpool.h): the display-only table, whatever the registry holds. The value is not consumed.
+    ULONG gate = LiverpoolImage() ? 0 : DriverStateEntryFullWddm();
 
     g_FullWddm = (gate == 1 || gate == 2);
     GuardLog("gate: EnableFullWddm %u%s", gate, gate == 1 ? " (one shot: consumed at start)" : "");

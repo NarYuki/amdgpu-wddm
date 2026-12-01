@@ -25,6 +25,7 @@ NTSTATUS Bc250AddDevice(_In_ const PDEVICE_OBJECT PhysicalDeviceObject, _Outptr_
     BoardMemoryIdentityClear(device);
     device->PhysicalDeviceObject = PhysicalDeviceObject;
     device->StopDone = TRUE; // No hardware start has been attempted yet.
+    device->Liverpool = LiverpoolImage();
     device->Rotation = D3DKMDT_VPPR_IDENTITY;
     StartHealthInitialize(device);
     CuModeInitialize(device);
@@ -58,6 +59,12 @@ NTSTATUS Bc250RemoveDevice(_In_ const PVOID MiniportDeviceContext)
     BC250_DEVICE* device = (BC250_DEVICE*)MiniportDeviceContext;
 
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_SUCCESS;
+    if (device->Liverpool) {
+        LiverpoolRemoveDevice(device);
+        AdapterOwnerRelease(device->PhysicalDeviceObject, 0);
+        ExFreePoolWithTag(device, BC250_TAG);
+        return STATUS_SUCCESS;
+    }
     // Remove may follow a failed start without an ordinary StopDevice.
     if (!device->StopDone) (void)Bc250StopDevice(device);
     BoardMemoryStop(device);
@@ -108,6 +115,8 @@ NTSTATUS Bc250StartDevice(_In_ const PVOID MiniportDeviceContext, _In_ PDXGK_STA
     *NumberOfVideoPresentSources = 0;
     *NumberOfChildren = 0;
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_DEVICE_BUSY;
+    if (device->Liverpool)
+        return LiverpoolStartDevice(device, DxgkStartInfo, DxgkInterface, NumberOfVideoPresentSources, NumberOfChildren);
     // M455: durable admission belongs to StartDevice, not DriverEntry/AddDevice.
     // A failed commit must leave hardware untouched and the handoff retryable.
     status=DriverStateActivateDevice(device->PhysicalDeviceObject);
@@ -416,6 +425,7 @@ NTSTATUS Bc250StopDevice(_In_ const PVOID MiniportDeviceContext)
     NTSTATUS connectorStatus;
 
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_SUCCESS;
+    if (device->Liverpool) return LiverpoolStopDevice(device);
     BoardMemoryStop(device);
 
     // BD-090. When DxgkDdiStopDeviceAndReleasePostDisplayOwnership fails, dxgkrnl calls DxgkDdiStopDevice after it
@@ -511,6 +521,7 @@ NTSTATUS Bc250StopDeviceAndReleasePostDisplayOwnership(_In_ PVOID MiniportDevice
     // TargetId: one active output; the actual id is returned below.
     RtlZeroMemory(DisplayInfo,sizeof(*DisplayInfo));
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_DEVICE_NOT_READY;
+    if (device->Liverpool) return LiverpoolStopAndRelease(device, DisplayInfo);
     // BD-090: the release's own lines, in the ring and so in the stop's kept file. After a pnputil restart that
     // leaves a black screen, the first question is whether dxgkrnl called this function at all.
     GuardLog("post-display release: target %lu started %u runtime changed %ld valid %ld", (ULONG)TargetId,
@@ -577,6 +588,7 @@ void Bc250ResetDevice(_In_ const PVOID MiniportDeviceContext)
     BC250_DEVICE* device = (BC250_DEVICE*)MiniportDeviceContext;
 
     if (device == NULL || !AdapterOwnerIs(device->PhysicalDeviceObject)) return;
+    if (device->Liverpool) return;  // nothing of the hardware was changed, so nothing goes back
     DcnCursorOffQuiet(device);      // the hardware pointer is ours too: register writes only (dcn_cursor.c)
     if (device->Modeset.PipeChanged || device->RuntimeDisplayChanged)
     {
@@ -629,6 +641,7 @@ BOOLEAN Bc250InterruptRoutine(_In_ const PVOID MiniportDeviceContext, _In_ ULONG
     BC250_DEVICE* device = (BC250_DEVICE*)MiniportDeviceContext;
     BOOLEAN ih, vsync, hpd;
 
+    if (device->Liverpool) return FALSE;    // no source of ours is enabled, and an acknowledge is a register write
     ProgressEnter(ProgressSiteIsr);     // interlocked stores only (hang.c): allowed at DIRQL
     InterlockedExchange64(&device->InterruptLastTime, (LONG64)KeQueryInterruptTime());
     InterlockedIncrement(&device->InterruptCount);
@@ -642,6 +655,7 @@ BOOLEAN Bc250InterruptRoutine(_In_ const PVOID MiniportDeviceContext, _In_ ULONG
 
 void Bc250DpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
+    if (((BC250_DEVICE*)MiniportDeviceContext)->Liverpool) return;
     ProgressEnter(ProgressSiteDeviceDpc);
     IhDpc((BC250_DEVICE*)MiniportDeviceContext);
     WddmGpuFence((BC250_DEVICE*)MiniportDeviceContext); // stage C: the vectors are consumed, the fence memory says whose they were
@@ -764,6 +778,7 @@ NTSTATUS Bc250GetChildContainerId(_In_ const PVOID MiniportDeviceContext, _In_ U
                                   _Inout_ PDXGK_CHILD_CONTAINER_ID ContainerId)
 {
     if (ChildUid != BC250_CHILD_UID || ContainerId == NULL) return STATUS_INVALID_PARAMETER;
+    if (((BC250_DEVICE*)MiniportDeviceContext)->Liverpool) return STATUS_MONITOR_NO_DESCRIPTOR;
     DpAudioContainerId((BC250_DEVICE*)MiniportDeviceContext, ContainerId->EldInfo.PortId,
                        ContainerId->EldInfo.ManufacturerName, ContainerId->EldInfo.ProductCode);
     return STATUS_MONITOR_NO_DESCRIPTOR;
@@ -774,6 +789,8 @@ NTSTATUS Bc250SetPowerState(_In_ const PVOID MiniportDeviceContext, _In_ ULONG D
 {
     BC250_DEVICE* device=(BC250_DEVICE*)MiniportDeviceContext;
     if (!device || !AdapterOwnerIs(device->PhysicalDeviceObject)) return STATUS_DEVICE_NOT_READY;
+    // Liverpool: the firmware's scan-out is kept in every power state this driver is told about; no register.
+    if (device->Liverpool) return STATUS_SUCCESS;
     // BD-059: down for a system sleep or shutdown ends the GPU DWM session while the registry is still up (registry
     // only, before any hardware step); the way back to D0 marks it again if devices still use the path.
     if (DeviceUid==DISPLAY_ADAPTER_HW_ID && DevicePowerState!=PowerDeviceD0)

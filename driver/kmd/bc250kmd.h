@@ -536,7 +536,11 @@ typedef struct _BC250_DEVICE {
     // device, not in a start: dxgkrnl may query and hold an interface across a stop and a start.
     BC250_OPM Opm;
     BC250_QUERY_LOG QueryLog;
+    // liverpool.h: a device of a Liverpool image (PS4, PCI 1002:9923). Set in AddDevice, never on a BC-250 image.
+    BOOLEAN Liverpool;
 } BC250_DEVICE;
+
+#include "liverpool.h"
 
 // The committed source size (modeset.c): the size of the surface the plane reads. Post's until a commit changes it;
 // the OTG timing is always Post's. Read at any IRQL: the pair changes only inside wddm.c's primary transaction.

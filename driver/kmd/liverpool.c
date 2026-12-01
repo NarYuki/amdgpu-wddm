@@ -1,0 +1,442 @@
+// PlayStation 4 "Liverpool" (PCI 1002:9923), stage 0: the display-only table on the firmware's scan-out.
+//
+// What the console is, as far as this file needs to know:
+//   - The GPU is a GCN2 / Sea Islands part with a DCE 8 display engine, not the DCN 2.01 of the BC-250. Not one
+//     register sequence of dcn*.c, connector*.c, modeset.c, hdmi_link.c or dpaudio.c applies to it.
+//   - The picture leaves the SoC as DisplayPort and reaches the HDMI socket through a proprietary bridge that
+//     the firmware (a UEFI GOP driver) has already brought up at 1920x1080@60. A driver that retrains the link,
+//     touches the encoder, the PHY or a PLL, uses AUX or reprograms the CRTC timing loses the picture until the
+//     next power cycle. Nothing in an operating system can bring the bridge back.
+//   - VRAM is a carve-out of system RAM (GPU MC 0xF00000000 is CPU physical 0x100000000) and holds the GOP
+//     framebuffer. The display engine does not snoop the CPU caches, so the framebuffer mapping must be write
+//     combined or uncached. DisplayMapFramebuffer (display.c) maps it that way and records which one it got.
+//   - Windows runs under a thin SVM hypervisor whose VMMCALL 'PS4L' prints a string on the console UART.
+//
+// What stage 0 therefore does: it binds, takes the POST framebuffer from dxgkrnl, offers exactly that one mode and
+// presents by CPU copy (display.c, unchanged). It WRITES NO GPU REGISTER. Device->Mmio stays NULL for the whole
+// life of the device, which is the condition under which every MMIO helper of this driver refuses, and the
+// start below calls none of the BC-250 sub-starts in the first place. Its own BAR5 mapping exists for the
+// duration of one function, is mapped PAGE_READONLY, and is used for the reads of LiverpoolProbe only.
+//
+// The boot-loop guard (guard.c) is active and durable here: a start that cannot record its count is refused.
+// Nothing in user mode confirms a start on this console, so the driver does it itself once presents have been
+// arriving for LIVERPOOL_CONFIRM_SECONDS (LiverpoolPresented). That covers a crash or a hang in the start and in
+// the first minute of the desktop. It does not cover a driver that runs while the screen stays black.
+#include "bc250kmd.h"
+#include "state_kernel.h"
+
+// ---- the console log -----------------------------------------------------------------------------------------
+
+void LiverpoolSerialLog(_In_z_ const char* Line)
+{
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL && defined(__clang__)
+    // Copied by hand: this runs at whatever IRQL GuardLog was called at. The hypervisor reads the bytes through
+    // the guest's page tables, and this stack is nonpaged.
+    static const char prefix[] = "ps4gpu: ";
+    char text[256];
+    unsigned long long length = 0, call = 0x4C345350ull;    // 'PS4L'
+    const char* from;
+
+    for (from = prefix; *from != 0; from++) text[length++] = *from;
+    for (from = Line; *from != 0 && length < sizeof(text) - 2; from++) text[length++] = *from;
+    text[length++] = '\n';
+    text[length] = 0;
+    __asm__ __volatile__("vmmcall" : "+a"(call) : "c"(text), "d"(length) : "memory");
+#else
+    UNREFERENCED_PARAMETER(Line);
+#endif
+}
+
+// ---- the settings policy -------------------------------------------------------------------------------------
+//
+// The state catalog refuses a package whose defaults differ from the compiled ones (driver/state/state.c), so the
+// registry of a Liverpool install holds the BC-250 factory values: EnableMmio 1, EnableDcnWrite 1, EnableGfx 1 and
+// so on. They must not be believed here. Every gate of this driver is named Enable<Something> and is closed at 0,
+// so on a Liverpool image every such name reads 0, and so do the four switches below that are not named that way.
+// The start in this file does not depend on it (it calls no gated sub-start); this is the second lock.
+BOOLEAN LiverpoolSetting(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
+{
+    static const PCWSTR closed[] = { L"CpuTune", L"DpmMode", L"BootLogo", L"LabDiagnostics" };
+    static const WCHAR enable[] = L"Enable";
+    ULONG i;
+
+    *Value = 0;
+    for (i = 0; i < RTL_NUMBER_OF(enable) - 1; i++) if (Name[i] != enable[i]) break;
+    if (i == RTL_NUMBER_OF(enable) - 1) return TRUE;
+    for (i = 0; i < RTL_NUMBER_OF(closed); i++) if (wcscmp(Name, closed[i]) == 0) return TRUE;
+    return FALSE;
+}
+
+// ---- the read-only probe -------------------------------------------------------------------------------------
+
+// DCE 8 and the interrupt controller, as byte offsets into BAR5. The names are those of the Linux headers
+// (dce_8_0_d.h and oss_2_0_d.h give dword indices; cikd.h gives the same registers as byte offsets).
+#define LVP_MC_VM_FB_LOCATION               (0x0809u * 4)
+#define LVP_MC_VM_FB_OFFSET                 (0x081Au * 4)
+#define LVP_IH_RB_CNTL                      (0x0F80u * 4)
+#define LVP_IH_RB_RPTR                      (0x0F82u * 4)
+#define LVP_IH_RB_WPTR                      (0x0F83u * 4)
+#define LVP_IH_CNTL                         (0x0F86u * 4)
+#define LVP_GRPH_ENABLE                     (0x1A00u * 4)
+#define LVP_GRPH_CONTROL                    (0x1A01u * 4)
+#define LVP_GRPH_PRIMARY_SURFACE_ADDRESS    (0x1A04u * 4)
+#define LVP_GRPH_PITCH                      (0x1A06u * 4)
+#define LVP_GRPH_PRIMARY_SURFACE_ADDRESS_HI (0x1A07u * 4)
+#define LVP_GRPH_X_END                      (0x1A0Du * 4)
+#define LVP_GRPH_Y_END                      (0x1A0Eu * 4)
+#define LVP_VIEWPORT_SIZE                   (0x1B5Du * 4)
+#define LVP_CRTC_H_TOTAL                    (0x1B80u * 4)
+#define LVP_CRTC_H_BLANK_START_END          (0x1B81u * 4)
+#define LVP_CRTC_V_TOTAL                    (0x1B87u * 4)
+#define LVP_CRTC_V_BLANK_START_END          (0x1B8Du * 4)
+#define LVP_CRTC_CONTROL                    (0x1B9Cu * 4)
+#define LVP_CRTC_BLANK_CONTROL              (0x1B9Du * 4)
+#define LVP_PROBE_BYTES                     0x8000u     // covers the highest offset above
+#define LVP_IH_RB_ENABLE                    0x1u        // IH_RB_CNTL
+#define LVP_IH_ENABLE_INTR                  0x1u        // IH_CNTL
+#define LVP_BAR5_CONFIG_OFFSET              0x24u
+
+// A level-triggered line that the GPU holds asserted and nobody acknowledges is an interrupt storm: this driver
+// acknowledges nothing, because that is a register write. With a message-signalled interrupt there is no line to
+// hold. 1 starts the device all the same (a build for a console on which the log has shown the line to be quiet).
+#ifndef LIVERPOOL_ALLOW_LINE_IH
+#define LIVERPOOL_ALLOW_LINE_IH 0
+#endif
+
+static ULONG ProbeRead(_In_ const UCHAR* Base, ULONG Offset)
+{
+    return READ_REGISTER_ULONG((PULONG)(ULONG_PTR)(Base + Offset));
+}
+
+// What Windows assigned: FALSE when there is no interrupt resource at all.
+static BOOLEAN ProbeInterrupt(_In_ const BC250_DEVICE* Device, _Out_ BOOLEAN* Message)
+{
+    PCM_RESOURCE_LIST list = Device->DeviceInfo.TranslatedResourceList;
+    BOOLEAN found = FALSE;
+    ULONG i, j;
+
+    *Message = FALSE;
+    for (i = 0; list != NULL && i < list->Count; i++) {
+        PCM_PARTIAL_RESOURCE_LIST partial = &list->List[i].PartialResourceList;
+        for (j = 0; j < partial->Count; j++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[j];
+            if (d->Type != CmResourceTypeInterrupt) continue;
+            found = TRUE;
+            *Message = (d->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0;
+            GuardLog("liverpool: interrupt resource %s, flags 0x%X", *Message ? "message" : "line", (ULONG)d->Flags);
+        }
+    }
+    if (!found) GuardLog("liverpool: no interrupt resource");
+    return found;
+}
+
+// The register BAR by the rule of mmio.c: what configuration space says BAR5 holds must be a memory resource of
+// the list PnP translated for this device.
+static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Start)
+{
+    PCM_RESOURCE_LIST list = Device->DeviceInfo.TranslatedResourceList;
+    ULONG bar = 0, read = 0, i, j;
+    NTSTATUS status;
+
+    Start->QuadPart = 0;
+    status = Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG, &bar,
+                                                LVP_BAR5_CONFIG_OFFSET, sizeof(bar), &read);
+    if (!NT_SUCCESS(status) || read != sizeof(bar)) return NT_SUCCESS(status) ? STATUS_DEVICE_DATA_ERROR : status;
+    if ((bar & 1) != 0 || (bar & ~0xFul) == 0) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (i = 0; list != NULL && i < list->Count; i++) {
+        PCM_PARTIAL_RESOURCE_LIST partial = &list->List[i].PartialResourceList;
+        for (j = 0; j < partial->Count; j++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[j];
+            if (d->Type == CmResourceTypeMemory && d->u.Memory.Length >= LVP_PROBE_BYTES &&
+                d->u.Memory.Start.HighPart == 0 && d->u.Memory.Start.LowPart == (bar & ~0xFul)) {
+                *Start = d->u.Memory.Start;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+}
+
+// Reads only, through a read-only mapping that does not outlive this function. It answers, in the log, the three
+// questions a black screen raises first: is the CRTC the firmware lit still running, is it scanning out the
+// surface dxgkrnl handed over, and can the GPU interrupt this driver. Only the last one can refuse the start.
+// A probe that cannot find or map BAR5 says so and refuses nothing: the display path needs no register.
+static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device)
+{
+    PHYSICAL_ADDRESS bar;
+    const UCHAR* mmio;
+    ULONG hTotal, vTotal, hBlank, vBlank, crtc, blank, enable, control, low, high, pitch, xEnd, yEnd, viewport;
+    ULONG location, offset, ihRing, ihControl, ihRptr, ihWptr;
+    ULONGLONG surface, vramMc, vramCpu, expected;
+    BOOLEAN message = FALSE, interrupt;
+    NTSTATUS status;
+
+    interrupt = ProbeInterrupt(Device, &message);
+    status = ProbeFindBar(Device, &bar);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: probe skipped, BAR5 not identified 0x%08X", (ULONG)status);
+        return STATUS_SUCCESS;
+    }
+    mmio = (const UCHAR*)MmMapIoSpaceEx(bar, LVP_PROBE_BYTES, PAGE_READONLY | PAGE_NOCACHE);
+    if (mmio == NULL) {
+        GuardLog("liverpool: probe skipped, BAR5 0x%llX not mapped", (ULONGLONG)bar.QuadPart);
+        return STATUS_SUCCESS;
+    }
+    hTotal = ProbeRead(mmio, LVP_CRTC_H_TOTAL);
+    vTotal = ProbeRead(mmio, LVP_CRTC_V_TOTAL);
+    hBlank = ProbeRead(mmio, LVP_CRTC_H_BLANK_START_END);
+    vBlank = ProbeRead(mmio, LVP_CRTC_V_BLANK_START_END);
+    crtc = ProbeRead(mmio, LVP_CRTC_CONTROL);
+    blank = ProbeRead(mmio, LVP_CRTC_BLANK_CONTROL);
+    enable = ProbeRead(mmio, LVP_GRPH_ENABLE);
+    control = ProbeRead(mmio, LVP_GRPH_CONTROL);
+    low = ProbeRead(mmio, LVP_GRPH_PRIMARY_SURFACE_ADDRESS);
+    high = ProbeRead(mmio, LVP_GRPH_PRIMARY_SURFACE_ADDRESS_HI);
+    pitch = ProbeRead(mmio, LVP_GRPH_PITCH);
+    xEnd = ProbeRead(mmio, LVP_GRPH_X_END);
+    yEnd = ProbeRead(mmio, LVP_GRPH_Y_END);
+    viewport = ProbeRead(mmio, LVP_VIEWPORT_SIZE);
+    location = ProbeRead(mmio, LVP_MC_VM_FB_LOCATION);
+    offset = ProbeRead(mmio, LVP_MC_VM_FB_OFFSET);
+    ihRing = ProbeRead(mmio, LVP_IH_RB_CNTL);
+    ihControl = ProbeRead(mmio, LVP_IH_CNTL);
+    ihRptr = ProbeRead(mmio, LVP_IH_RB_RPTR);
+    ihWptr = ProbeRead(mmio, LVP_IH_RB_WPTR);
+    MmUnmapIoSpace((PVOID)(ULONG_PTR)mmio, LVP_PROBE_BYTES);
+
+    GuardLog("liverpool: BAR5 0x%llX crtc total %lux%lu hblank 0x%08X vblank 0x%08X control 0x%08X blank 0x%08X",
+             (ULONGLONG)bar.QuadPart, (hTotal & 0x1FFFu) + 1, (vTotal & 0x1FFFu) + 1, hBlank, vBlank, crtc, blank);
+    GuardLog("liverpool: grph enable 0x%X control 0x%08X pitch %lu end %lux%lu viewport 0x%08X", enable, control,
+             pitch, xEnd, yEnd, viewport);
+    // The memory controller's view of the carve-out: MC address in 16 MiB units, CPU address in 4 MiB units.
+    surface = ((ULONGLONG)high << 32) | (low & ~0xFFul);
+    vramMc = (ULONGLONG)(location & 0xFFFFu) << 24;
+    vramCpu = (ULONGLONG)offset << 22;
+    expected = surface >= vramMc ? vramCpu + (surface - vramMc) : 0;
+    GuardLog("liverpool: scan-out MC 0x%llX, VRAM MC 0x%llX at CPU 0x%llX: CPU 0x%llX, POST 0x%llX, %s", surface,
+             vramMc, vramCpu, expected, (ULONGLONG)Device->Post.PhysicAddress.QuadPart,
+             expected == (ULONGLONG)Device->Post.PhysicAddress.QuadPart ? "the POST framebuffer is on screen"
+                                                                         : "NOT the POST framebuffer");
+    GuardLog("liverpool: ih ring 0x%08X control 0x%08X rptr 0x%X wptr 0x%X", ihRing, ihControl, ihRptr, ihWptr);
+    if (interrupt && !message && (ihRing & LVP_IH_RB_ENABLE) && (ihControl & LVP_IH_ENABLE_INTR)) {
+        GuardLog("liverpool: the GPU interrupt controller is enabled on a line interrupt nobody acknowledges");
+        if (!LIVERPOOL_ALLOW_LINE_IH) return STATUS_DEVICE_HARDWARE_ERROR;
+        GuardLog("liverpool: started all the same, this image allows it");
+    }
+    return STATUS_SUCCESS;
+}
+
+// ---- the confirmation of a start ------------------------------------------------------------------------------
+
+#define LIVERPOOL_CONFIRM_SECONDS 60u
+#define LIVERPOOL_CONFIRM_PRESENTS 32u
+
+// One adapter owns this image (adapter_owner.c), and dxgkrnl serializes its presents against start and stop.
+static ULONGLONG g_FirstPresent;
+static ULONG g_Presents;
+static BOOLEAN g_Confirmed;
+
+void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
+{
+    ULONGLONG now;
+
+    UNREFERENCED_PARAMETER(Device);
+    if (g_Confirmed || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    now = KeQueryInterruptTime();
+    if (g_Presents == 0) g_FirstPresent = now;
+    if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS) g_Presents++;
+    if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS ||
+        now - g_FirstPresent < (ULONGLONG)LIVERPOOL_CONFIRM_SECONDS * 10000000ull) return;
+    // Once per start, whatever the registry answers: a failed write leaves the count, which is the safe side.
+    g_Confirmed = TRUE;
+    GuardLog("liverpool: presents for %u s, confirming this start 0x%08X", LIVERPOOL_CONFIRM_SECONDS,
+             (ULONG)GuardConfirmStartDurable());
+}
+
+// ---- the device life cycle ------------------------------------------------------------------------------------
+
+NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INFO StartInfo,
+                              _In_ PDXGKRNL_INTERFACE Interface, _Out_ PULONG Sources, _Out_ PULONG Children)
+{
+    ULONG pci = 0, bytes = 0;
+    NTSTATUS status;
+
+    // The durable state first, as on the BC-250: nothing below may run on an unpublished generation (pnp.c).
+    status = DriverStateActivateDevice(Device->PhysicalDeviceObject);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: start refused, state activation 0x%08X", (ULONG)status);
+        return status;
+    }
+    GuardStage(StageStartEnter);
+    GuardLogKeepEpisode(L"start");
+    GuardRecordStartAttempt();
+    // The boot-loop guard, durable: counted and flushed before the first thing that could take the machine down.
+    status = GuardCheckAndCountStart(TRUE);
+    if (!NT_SUCCESS(status)) {
+        GuardStage(StageRefusedByGuard);
+        GuardStartStep(L"BootLoopGuard");
+        GuardRecordStartRefused(status);
+        return status;
+    }
+    GuardStage(StageStartGuardPassed);
+
+    Device->StopDone = FALSE;
+    Device->Started = FALSE;
+    Device->SourceVisible = FALSE;
+    Device->ModeActive = FALSE;
+    Device->CommitSeen = Device->PresentSeen = FALSE;
+    Device->InheritedSignalValid = FALSE;
+    // No startup hold: SetVidPnSourceVisibility then takes its no-MMIO branch, which blanks by clearing the
+    // framebuffer and unblanks by doing nothing (display.c SetVisibilityCore).
+    InterlockedExchange(&Device->StartVisibilityPending, 0);
+    Device->DisplayReservationEnd = 0;
+    Device->RuntimeFramebufferLength = 0;
+    Device->RuntimePostValid = 0;
+    Device->RuntimeDisplayChanged = 0;
+    Device->DisplayStart = BC250_DISPLAY_START_UNKNOWN;
+    Device->ColdScanoutBytes = 0;
+    Device->FirmwarePipesHeld = 0;
+    // The conditions every register helper of this driver refuses under. Nothing in this file changes them.
+    Device->Mmio = NULL;
+    Device->MmioWriteEnabled = FALSE;
+    Device->DcnWriteEnabled = FALSE;
+    Device->VidPnFlipEnabled = FALSE;
+    Device->VramEnabled = FALSE;
+    Device->FullWddm = FALSE;
+    g_FirstPresent = 0;
+    g_Presents = 0;
+    g_Confirmed = FALSE;
+    ConnectorChildBegin(Device);
+    StartHealthBegin(Device, FALSE);
+
+    Device->StartInfo = *StartInfo;
+    RtlZeroMemory(&Device->Dxgk, sizeof(Device->Dxgk));
+    RtlCopyMemory(&Device->Dxgk, Interface, min((SIZE_T)Interface->Size, sizeof(Device->Dxgk)));
+
+    GuardStartStep(L"DxgkCbGetDeviceInformation");
+    status = Device->Dxgk.DxgkCbGetDeviceInformation(Device->Dxgk.DeviceHandle, &Device->DeviceInfo);
+    if (!NT_SUCCESS(status)) goto failed;
+    GuardStage(StageStartDeviceInfo);
+
+    GuardStartStep(L"LiverpoolIdentity");
+    status = Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle, DXGK_WHICHSPACE_CONFIG, &pci, 0, sizeof(pci),
+                                                &bytes);
+    Device->PciId = NT_SUCCESS(status) && bytes == sizeof(pci) ? pci : 0;
+    GuardLog("liverpool: PCI %04lX:%04lX, read 0x%08X", Device->PciId & 0xFFFFu, Device->PciId >> 16, (ULONG)status);
+    if (Device->PciId != LIVERPOOL_PCI_ID) {
+        GuardLog("liverpool: this image starts 1002:9923 only");
+        status = STATUS_NOT_SUPPORTED;
+        goto failed;
+    }
+
+    GuardStartStep(L"AcquirePostDisplayOwnership");
+    status = Device->Dxgk.DxgkCbAcquirePostDisplayOwnership(Device->Dxgk.DeviceHandle, &Device->Post);
+    GuardStartStep(L"PostDisplayGeometry");
+    GuardLog("post display acquired status 0x%08X %ux%u pitch %u format %u address %llX target %u", status,
+             Device->Post.Width, Device->Post.Height, Device->Post.Pitch, (ULONG)Device->Post.ColorFormat,
+             (ULONGLONG)Device->Post.PhysicAddress.QuadPart, Device->Post.TargetId);
+    Device->DisplayStart = Bc250DisplayStartClassify(status, Device->Post.Width, Device->Post.Height,
+                                                     Device->Post.Pitch, (ULONGLONG)Device->Post.PhysicAddress.QuadPart);
+    GuardStartDisplay(Device->DisplayStart);
+    if (Device->DisplayStart != BC250_DISPLAY_START_INHERITED) {
+        // Stage 0 lights nothing. Without the firmware's display there is nothing it could show.
+        RtlZeroMemory(&Device->Post, sizeof(Device->Post));
+        GuardLog("liverpool: no firmware display handed over, nothing to inherit");
+        status = STATUS_GRAPHICS_NO_ACTIVE_VIDPN;
+        goto failed;
+    }
+    GuardStage(StageStartPostDisplayAcquired);
+
+    GuardStartStep(L"DisplayMapFramebuffer");
+    status = DisplayMapFramebuffer(Device);
+    if (!NT_SUCCESS(status)) goto failed;
+    GuardLog("liverpool: framebuffer mapped %s, %llu bytes",
+             Device->FramebufferCacheProtect == PAGE_WRITECOMBINE ? "write combined" : "uncached",
+             (ULONGLONG)Device->FramebufferLength);
+    GuardStage(StageStartFramebufferMapped);
+
+    GuardStartStep(L"LiverpoolProbe");
+    status = LiverpoolProbe(Device);
+    if (!NT_SUCCESS(status)) goto failed;
+
+    // The one mode: the POST geometry with unspecified frequencies, the display-only form (FullWddm is FALSE, so
+    // this reads no register), and modeset.c's software state for it: one source mode, identity, no EDID.
+    GuardStartStep(L"DisplayPrepareInheritedTiming");
+    status = DisplayPrepareInheritedTiming(Device);
+    if (!NT_SUCCESS(status)) goto failed;
+    ModesetStart(Device);
+    GuardStage(StageStartMmioDone);
+
+    InterlockedExchange(&Device->RetainedPowerPhase, BC250_POWER_ACTIVE);
+    Device->Started = TRUE;
+    *Sources = 1;
+    *Children = 1;
+    GuardStage(StageStartDone);
+    GuardRecordStartStarted();
+    GuardLog("liverpool: started, display-only, no register written");
+    return STATUS_SUCCESS;
+
+failed:
+    GuardLog("liverpool: start failing 0x%08X", (ULONG)status);
+    GuardStartFailureMark();
+    (void)LiverpoolStopDevice(Device);
+    StartHealthClose(Device);
+    GuardStage(StageStartFailed);
+    GuardRecordStartFailed(status);
+    return status;
+}
+
+NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
+{
+    BOOLEAN wasStarted;
+
+    if (Device->StopDone) return STATUS_SUCCESS;
+    wasStarted = Device->Started;
+    GuardRecordStopBegin(Device);
+    GuardStage(StageStopEnter);
+    GuardLogKeepEpisode(L"stop");
+    Device->InheritedSignalValid = FALSE;
+    Device->SystemDisplayReady = FALSE;
+    // Nothing of the display was changed, so there is nothing to restore for the next owner.
+    Device->PostDisplayStopAttempted = TRUE;
+    Device->PostDisplayStopStatus = STATUS_SUCCESS;
+    Device->Started = FALSE;
+    Device->ModeActive = FALSE;
+    Device->SourceVisible = FALSE;
+    Device->CommitSeen = FALSE;
+    Device->PresentSeen = FALSE;
+    DisplayUnmapFramebuffer(Device);
+    Device->StopDone = TRUE;
+    if (wasStarted) GuardReleaseStart();
+    GuardStage(StageStopDone);
+    GuardRecordStopDone();
+    GuardLogKeep();
+    return STATUS_SUCCESS;
+}
+
+// The screen is kept: the next owner (Basic Display after an uninstall, this driver after a restart of the
+// device) continues on the framebuffer the firmware set up, which is still what the CRTC scans out.
+NTSTATUS LiverpoolStopAndRelease(_Inout_ BC250_DEVICE* Device, _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo)
+{
+    const BOOLEAN inherited = Device->Started && Device->DisplayStart == BC250_DISPLAY_START_INHERITED;
+
+    RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
+    GuardLog("liverpool: post-display release, started %u", (UINT)Device->Started);
+    // WDDM 1.2: the surface on screen is black when the next owner takes it.
+    if (Device->Framebuffer != NULL && Device->FramebufferLength != 0)
+        RtlZeroMemory(Device->Framebuffer, Device->FramebufferLength);
+    (void)LiverpoolStopDevice(Device);
+    if (!inherited) return STATUS_NOT_SUPPORTED;
+    *DisplayInfo = Device->Post;
+    DisplayInfo->TargetId = BC250_CHILD_UID;
+    return STATUS_SUCCESS;
+}
+
+// What AddDevice set up, and nothing of the subsystems that a Liverpool start never started.
+void LiverpoolRemoveDevice(_Inout_ BC250_DEVICE* Device)
+{
+    (void)LiverpoolStopDevice(Device);
+    StartHealthRemove(Device);
+    InteropRemove(Device);
+    DisplayUnmapFramebuffer(Device);
+}
