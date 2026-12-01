@@ -89,6 +89,8 @@ typedef struct _LVP_HW {
     BOOLEAN GartSaved, GartEnabled;
     ULONG SavedL1Tlb, SavedL2Cntl, SavedL2Cntl3, SavedContext0Cntl, SavedContext0Cntl2;
     ULONG SavedContext0Start, SavedContext0End, SavedContext0Base, SavedContext0Fault;
+    BOOLEAN ApertureSaved;          // level 2 programmed the system aperture and closed the AGP window
+    ULONG SavedApertureLow, SavedApertureHigh, SavedApertureDefault, SavedAgpBase, SavedAgpTop, SavedAgpBot;
 
     // Interrupt ring.
     LVP_MEM Ih;                     // the ring and, in its last page, the write pointer the GPU writes back

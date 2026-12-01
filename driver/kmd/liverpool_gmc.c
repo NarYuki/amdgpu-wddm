@@ -3,15 +3,15 @@
 // Follows gmc_v7_0.c of the Linux amdgpu driver (MIT license, Copyright Advanced Micro Devices, Inc.):
 // gmc_v7_0_gart_enable for level 2, with these differences, all on the side of writing less:
 //
-//   - gmc_v7_0_mc_program is NOT run. It stops the display around the update, locks out the VGA aperture, and
-//     writes where VRAM and the system aperture are. On this console the firmware has set all of that and the
-//     picture depends on it. Level 1 reads the values and checks that they are the ones Linux would write
-//     (system aperture = the VRAM range); if they are not, the level fails and nothing is written. The HDP
-//     registers of that function are not written either: this driver reaches VRAM as system RAM, never through
-//     the BAR0 aperture, so there is no HDP path to initialize or flush.
-//   - MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR and the AGP window are left as found. Linux points the first at its
-//     scratch page and closes the second; here the AGP window only has to stay clear of the GART range, which
-//     level 1 checks.
+//   - Of gmc_v7_0_mc_program, level 2 runs only the "update configuration" part: the system aperture becomes the
+//     VRAM range, its default page a page of the VRAM this stage owns, and the AGP window is closed. The firmware
+//     (Orbis) leaves the aperture at MC 0..18 GiB and the AGP window open over nearly all of the 40 bit space,
+//     which would hide the GART at MC 0. The PS4 Linux kernel writes the same values on this console with the
+//     display running (this version of mc_program does not stop it). VRAM itself is NOT moved: FB_LOCATION,
+//     FB_OFFSET and CONFIG_MEMSIZE stay locked in the accessor, and the scan-out address is in the FB range, which
+//     the MC resolves before the AGP window and the system aperture. Not run from that function: the HDP
+//     initialization (this driver reaches VRAM as system RAM, never through the BAR0 aperture), the VGA lockout
+//     (display registers) and BIF_FB_EN. Level 1 still only reads and logs what level 2 will change.
 //   - Only VMID 0 is set up. Contexts 1 to 15 belong to the per-process address spaces of stage 2
 //     (LvpVmSetPageTable), and VM_CONTEXT1_CNTL is not touched.
 //   - No golden register and no clock gating table of cik.c is applied (they include display and clock
@@ -112,15 +112,13 @@ NTSTATUS LvpGmcVerify(_Inout_ LVP_HW* Hw)
     }
     GuardLog("liverpool: mc: VRAM as a whole %s RAM that Windows manages",
              RangeIsRam(Hw->VramCpu, Hw->VramBytes) ? "OVERLAPS" : "is not");
-    if (low != (ULONG)(Hw->VramMc >> 12) || high != (ULONG)(top >> 12)) {
-        GuardLog("liverpool: mc: FAIL the system aperture is not the VRAM range; it is not ours to change");
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    // An open AGP window (bottom <= top, in 4 MiB units) must not cover GPU addresses the GART will use.
-    if (agpBot <= agpTop && ((ULONGLONG)agpBot << 22) < LVP_GART_BYTES) {
-        GuardLog("liverpool: mc: FAIL the AGP window is open over the GART range");
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    // Not a failure any more: level 2 programs both as Linux does (LvpMcProgram). Said here, so that a level 1 log
+    // shows what level 2 will change.
+    if (low != (ULONG)(Hw->VramMc >> 12) || high != (ULONG)(top >> 12))
+        GuardLog("liverpool: mc: note, the system aperture is not the VRAM range; level 2 sets it as Linux does");
+    if (agpBot <= agpTop)
+        GuardLog("liverpool: mc: note, the AGP window is open (MC 0x%llX..0x%llX); level 2 closes it as Linux does",
+                 (ULONGLONG)agpBot << 22, (((ULONGLONG)agpTop + 1) << 22) - 1);
     if (LvpRead(Hw, LVP_mmSRBM_STATUS) & LVP_SRBM_STATUS_MC_BUSY_MASK)
         GuardLog("liverpool: mc: note, the memory controller reports busy");
     if (NT_SUCCESS(status))
@@ -178,6 +176,80 @@ NTSTATUS LvpVmSetPageTable(_In_ LVP_HW* Hw, ULONG Vmid, ULONGLONG TableMc)
     return STATUS_SUCCESS;
 }
 
+// Waits up to 100 ms for the memory controller to go idle, as gmc_v7_0_wait_for_idle (SRBM_STATUS, the VMC and MC
+// busy bits). Reads only.
+static BOOLEAN McIdle(_In_ LVP_HW* Hw)
+{
+    ULONG i;
+    for (i = 0; i < 1000; i++) {
+        if (!(LvpRead(Hw, LVP_mmSRBM_STATUS) & LVP_SRBM_STATUS_MC_BUSY_MASK)) return TRUE;
+        KeStallExecutionProcessor(100);
+    }
+    return FALSE;
+}
+
+// The "update configuration" part of gmc_v7_0_mc_program: system aperture = VRAM, its default page in the VRAM
+// this stage owns (Linux: its scratch page in VRAM), AGP window closed (base 0, top 0, bottom 0x3FFFFFF).
+static NTSTATUS LvpMcProgram(_Inout_ LVP_HW* Hw)
+{
+    const ULONGLONG vramEnd = Hw->VramMc + Hw->VramBytes - 1;
+    // The second MiB of the 2 MiB this stage owns; the first holds the GART table.
+    const ULONGLONG scratchMc = Hw->VramMc + Hw->VramBytes - LVP_VRAM_OWNED_BYTES / 2;
+    const ULONG wantLow = (ULONG)(Hw->VramMc >> 12), wantHigh = (ULONG)(vramEnd >> 12);
+    const ULONG wantDefault = (ULONG)(scratchMc >> 12);
+    ULONG low, high, def, base, top, bot;
+
+    Hw->SavedApertureLow = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR);
+    Hw->SavedApertureHigh = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR);
+    Hw->SavedApertureDefault = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR);
+    Hw->SavedAgpBase = LvpRead(Hw, LVP_mmMC_VM_AGP_BASE);
+    Hw->SavedAgpTop = LvpRead(Hw, LVP_mmMC_VM_AGP_TOP);
+    Hw->SavedAgpBot = LvpRead(Hw, LVP_mmMC_VM_AGP_BOT);
+    Hw->ApertureSaved = TRUE;
+    GuardLog("liverpool: mc: found aperture 0x%08X..0x%08X default 0x%08X, AGP base 0x%08X bot 0x%08X top 0x%08X",
+             Hw->SavedApertureLow, Hw->SavedApertureHigh, Hw->SavedApertureDefault, Hw->SavedAgpBase, Hw->SavedAgpBot,
+             Hw->SavedAgpTop);
+
+    if (!McIdle(Hw)) GuardLog("liverpool: mc: note, the memory controller is still busy before the update");
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR, wantLow);
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR, wantHigh);
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, wantDefault);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_BASE, 0);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_TOP, 0);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_BOT, 0x3FFFFFF);
+    if (!McIdle(Hw)) GuardLog("liverpool: mc: note, the memory controller is still busy after the update");
+
+    low = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR);
+    high = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR);
+    def = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR);
+    base = LvpRead(Hw, LVP_mmMC_VM_AGP_BASE);
+    top = LvpRead(Hw, LVP_mmMC_VM_AGP_TOP);
+    bot = LvpRead(Hw, LVP_mmMC_VM_AGP_BOT);
+    GuardLog("liverpool: mc: now aperture 0x%08X..0x%08X default 0x%08X, AGP base 0x%08X bot 0x%08X top 0x%08X",
+             low, high, def, base, bot, top);
+    if (low != wantLow || high != wantHigh || def != wantDefault || base != 0 || top != 0 || bot != 0x3FFFFFF) {
+        GuardLog("liverpool: mc: FAIL the aperture registers do not read back");
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    GuardLog("liverpool: mc: PASS, system aperture = VRAM, AGP window closed");
+    return STATUS_SUCCESS;
+}
+
+// Back to what level 2 found, after the GART is off again.
+static void LvpMcRestore(_Inout_ LVP_HW* Hw)
+{
+    if (!Hw->ApertureSaved || Hw->Mmio == NULL) return;
+    (void)McIdle(Hw);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_BASE, Hw->SavedAgpBase);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_TOP, Hw->SavedAgpTop);
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_BOT, Hw->SavedAgpBot);
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR, Hw->SavedApertureLow);
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR, Hw->SavedApertureHigh);
+    LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, Hw->SavedApertureDefault);
+    (void)McIdle(Hw);
+    Hw->ApertureSaved = FALSE;
+}
+
 // Level 2.
 NTSTATUS LvpGartEnable(_Inout_ LVP_HW* Hw)
 {
@@ -185,6 +257,9 @@ NTSTATUS LvpGartEnable(_Inout_ LVP_HW* Hw)
     PHYSICAL_ADDRESS physical;
     ULONG tmp, i, start, end, base, cntl;
     NTSTATUS status;
+
+    status = LvpMcProgram(Hw);
+    if (!NT_SUCCESS(status)) return status;     // LvpGartDisable puts the apertures back
 
     Hw->GartTableMc = Hw->VramMc + Hw->VramBytes - LVP_VRAM_OWNED_BYTES;
     physical.QuadPart = (LONGLONG)tableCpu;
@@ -296,6 +371,7 @@ void LvpGartDisable(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
         LvpGartFlush(Hw, 0);
     }
     Hw->GartSaved = Hw->GartEnabled = FALSE;
+    LvpMcRestore(Hw);
     if (Hw->GartTable != NULL) {
         MmUnmapIoSpace((PVOID)(ULONG_PTR)Hw->GartTable, LVP_GART_TABLE_BYTES);
         Hw->GartTable = NULL;

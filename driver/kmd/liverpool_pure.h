@@ -21,7 +21,8 @@ typedef unsigned int LVP_U32;
 // The display must survive whatever a bring-up step gets wrong, so the write accessor asks this before every write.
 // Refused: the dword ranges in which the DCE 8 register header (dce/dce_8_0_d.h) places a register - VGA and the
 // clock generators, DMIF, the DCE blocks themselves, the second DCE bank - and the registers that say where VRAM
-// is. Stage 1 names none of them (liverpool_regs.h); this is the second lock.
+// is (FB_LOCATION, FB_OFFSET, CONFIG_MEMSIZE). The system aperture and the AGP window are not among them: level 2
+// programs both as gmc_v7_0_mc_program does, which leaves VRAM, and the scan-out in it, where it is.
 static __inline int LvpWriteAllowed(LVP_U32 Reg)
 {
     if (Reg <= 0x017Fu) return 0;                       // MM_INDEX, VGA, DCCG, pixel clocks
@@ -30,7 +31,6 @@ static __inline int LvpWriteAllowed(LVP_U32 Reg)
     if (Reg >= 0x1600u && Reg <= 0x1FFFu) return 0;     // DCE: PLL, audio, DCP, GRPH, LB, SCL, CRTC, FMT, DIG, AUX
     if (Reg >= 0x4000u && Reg <= 0x4FFFu) return 0;     // DCE, second bank
     if (Reg == LVP_mmMC_VM_FB_LOCATION || Reg == LVP_mmMC_VM_FB_OFFSET) return 0;
-    if (Reg == LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR || Reg == LVP_mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR) return 0;
     if (Reg == LVP_mmCONFIG_MEMSIZE) return 0;
     return 1;
 }
