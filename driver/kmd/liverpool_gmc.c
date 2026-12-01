@@ -188,8 +188,10 @@ static BOOLEAN McIdle(_In_ LVP_HW* Hw)
     return FALSE;
 }
 
+#define LVP_AGP_BOT_CLOSED 0x3FFFFu      // bottom above top: the window is closed
+
 // The "update configuration" part of gmc_v7_0_mc_program: system aperture = VRAM, its default page in the VRAM
-// this stage owns (Linux: its scratch page in VRAM), AGP window closed (base 0, top 0, bottom 0x3FFFFFF).
+// this stage owns (Linux: its scratch page in VRAM), AGP window closed (base 0, top 0, bottom all ones).
 static NTSTATUS LvpMcProgram(_Inout_ LVP_HW* Hw)
 {
     const ULONGLONG vramEnd = Hw->VramMc + Hw->VramBytes - 1;
@@ -216,7 +218,8 @@ static NTSTATUS LvpMcProgram(_Inout_ LVP_HW* Hw)
     LvpWrite(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, wantDefault);
     LvpWrite(Hw, LVP_mmMC_VM_AGP_BASE, 0);
     LvpWrite(Hw, LVP_mmMC_VM_AGP_TOP, 0);
-    LvpWrite(Hw, LVP_mmMC_VM_AGP_BOT, 0x3FFFFFF);
+    // Linux writes 0x3FFFFFF; the field is 18 bits (4 MiB units of the 40 bit space) and reads back as 0x3FFFF.
+    LvpWrite(Hw, LVP_mmMC_VM_AGP_BOT, LVP_AGP_BOT_CLOSED);
     if (!McIdle(Hw)) GuardLog("liverpool: mc: note, the memory controller is still busy after the update");
 
     low = LvpRead(Hw, LVP_mmMC_VM_SYSTEM_APERTURE_LOW_ADDR);
@@ -227,7 +230,7 @@ static NTSTATUS LvpMcProgram(_Inout_ LVP_HW* Hw)
     bot = LvpRead(Hw, LVP_mmMC_VM_AGP_BOT);
     GuardLog("liverpool: mc: now aperture 0x%08X..0x%08X default 0x%08X, AGP base 0x%08X bot 0x%08X top 0x%08X",
              low, high, def, base, bot, top);
-    if (low != wantLow || high != wantHigh || def != wantDefault || base != 0 || top != 0 || bot != 0x3FFFFFF) {
+    if (low != wantLow || high != wantHigh || def != wantDefault || base != 0 || top != 0 || bot != LVP_AGP_BOT_CLOSED) {
         GuardLog("liverpool: mc: FAIL the aperture registers do not read back");
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
