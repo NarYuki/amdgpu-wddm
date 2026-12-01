@@ -71,6 +71,45 @@ static void CpHalt(_In_ LVP_HW* Hw)                    // gfx_v7_0_cp_gfx_enable
     LvpWrite(Hw, LVP_mmCP_ME_CNTL, LVP_CP_ME_CNTL_ME_HALT | LVP_CP_ME_CNTL_PFP_HALT | LVP_CP_ME_CNTL_CE_HALT);
 }
 
+// gfx_v7_0_soft_reset, the reset itself: with the CP halted and the RLC stopped, the memory controller's GFX port
+// stalled and cleared, GRBM_SOFT_RESET with the RLC, GFX, CP, CPF, CPC and CPG bits, SRBM_SOFT_RESET with the GRBM
+// and SEM bits, and the stall released. None of these is the display controller's bit (SRBM bit 5), which is never
+// set; a register that reads with it set is left alone.
+//
+// Measured on the console: a CP that stopped on a faulting indirect buffer does not fetch its ring again after a
+// halt and a new microcode load (rptr stays 0); it does after this reset. So every start begins with it, and it is
+// the engine reset a timeout recovery needs.
+static void GfxSoftReset(_In_ LVP_HW* Hw)
+{
+    const ULONG grbm = LVP_GRBM_SOFT_RESET_RLC | LVP_GRBM_SOFT_RESET_GFX | LVP_GRBM_SOFT_RESET_CP |
+                       LVP_GRBM_SOFT_RESET_CPF | LVP_GRBM_SOFT_RESET_CPC | LVP_GRBM_SOFT_RESET_CPG;
+    const ULONG srbm = LVP_SRBM_SOFT_RESET_GRBM | LVP_SRBM_SOFT_RESET_SEM;
+    ULONG tmp;
+
+    tmp = LvpRead(Hw, LVP_mmGMCON_DEBUG);
+    LvpWrite(Hw, LVP_mmGMCON_DEBUG, tmp | LVP_GMCON_DEBUG_GFX_STALL | LVP_GMCON_DEBUG_GFX_CLEAR);
+    KeStallExecutionProcessor(100);
+    tmp = LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    LvpWrite(Hw, LVP_mmGRBM_SOFT_RESET, tmp | grbm);
+    (void)LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+    LvpWrite(Hw, LVP_mmGRBM_SOFT_RESET, tmp & ~grbm);
+    (void)LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+    tmp = LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    if (!(tmp & LVP_SRBM_SOFT_RESET_DC)) {
+        LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, tmp | srbm);
+        (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+        KeStallExecutionProcessor(100);
+        LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, tmp & ~srbm);
+        (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+        KeStallExecutionProcessor(100);
+    }
+    tmp = LvpRead(Hw, LVP_mmGMCON_DEBUG);
+    LvpWrite(Hw, LVP_mmGMCON_DEBUG, tmp & ~(LVP_GMCON_DEBUG_GFX_STALL | LVP_GMCON_DEBUG_GFX_CLEAR));
+    KeStallExecutionProcessor(100);
+}
+
 static void RlcResume(_Inout_ LVP_HW* Hw)              // gfx_v7_0_rlc_resume
 {
     ULONG tmp;
@@ -188,6 +227,18 @@ NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw)
 
     // The one line of gfx_v7_0_constants_init this stage takes: a register read of the GFX block times out.
     LvpWrite(Hw, LVP_mmGRBM_CNTL, 0xFFu << LVP_GRBM_CNTL_READ_TIMEOUT_SHIFT);
+
+    // Both micro engine groups halted and the RLC stopped, then the reset of the GFX block (see GfxSoftReset).
+    Hw->CpTouched = Hw->RlcTouched = TRUE;
+    GuiIdleInterruptsOff(Hw);
+    CpHalt(Hw);
+    LvpWrite(Hw, LVP_mmCP_MEC_CNTL, LVP_CP_MEC_CNTL_ME1_HALT | LVP_CP_MEC_CNTL_ME2_HALT);
+    LvpWrite(Hw, LVP_mmRLC_CNTL, 0);
+    KeStallExecutionProcessor(50);
+    GfxSoftReset(Hw);
+    GuardLog("liverpool: gfx: soft reset done, GRBM_STATUS 0x%08X 0x%08X SRBM_STATUS 0x%08X CP_STAT 0x%08X",
+             LvpRead(Hw, LVP_mmGRBM_STATUS), LvpRead(Hw, LVP_mmGRBM_STATUS2), LvpRead(Hw, LVP_mmSRBM_STATUS),
+             LvpRead(Hw, LVP_mmCP_STAT));
 
     RlcResume(Hw);
     GuardLog("liverpool: rlc: started, version %lu, RLC_CNTL 0x%08X RLC_GPM_STAT 0x%08X GRBM_STATUS 0x%08X",

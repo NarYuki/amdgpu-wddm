@@ -46,6 +46,7 @@
 #define LVP_mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR        0x080F
 #define LVP_mmMC_VM_MX_L1_TLB_CNTL                      0x0819
 #define LVP_mmMC_VM_FB_OFFSET                           0x081A
+#define LVP_mmGMCON_DEBUG                               0x0D5F
 
 #define LVP_L1_TLB_ENABLE                               0x00000001u
 #define LVP_L1_TLB_FRAGMENT_PROCESSING                  0x00000002u
@@ -96,6 +97,8 @@
 #define LVP_SRBM_GFX_CNTL_VMID_SHIFT                    4
 #define LVP_SRBM_SOFT_RESET_DC                          0x00000020u     // the display controller: never set
 #define LVP_SRBM_SOFT_RESET_SDMA1                       0x00000040u
+#define LVP_SRBM_SOFT_RESET_GRBM                        0x00000100u
+#define LVP_SRBM_SOFT_RESET_SEM                         0x00008000u
 #define LVP_SRBM_SOFT_RESET_SDMA                        0x00100000u
 #define LVP_IH_RB_CNTL_ENABLE                           0x00000001u
 #define LVP_IH_RB_CNTL_WPTR_WRITEBACK_ENABLE            0x00000100u
@@ -191,7 +194,14 @@
 #define LVP_mmGRBM_GFX_INDEX                            0xC200
 
 #define LVP_GRBM_CNTL_READ_TIMEOUT_SHIFT                0
+#define LVP_GRBM_SOFT_RESET_CP                          0x00000001u
 #define LVP_GRBM_SOFT_RESET_RLC                         0x00000004u
+#define LVP_GRBM_SOFT_RESET_GFX                         0x00010000u
+#define LVP_GRBM_SOFT_RESET_CPF                         0x00020000u
+#define LVP_GRBM_SOFT_RESET_CPC                         0x00040000u
+#define LVP_GRBM_SOFT_RESET_CPG                         0x00080000u
+#define LVP_GMCON_DEBUG_GFX_STALL                       0x00000001u
+#define LVP_GMCON_DEBUG_GFX_CLEAR                       0x00000002u
 #define LVP_GRBM_GFX_INDEX_SH_INDEX_SHIFT               8
 #define LVP_GRBM_GFX_INDEX_SE_INDEX_SHIFT               16
 #define LVP_GRBM_GFX_INDEX_SH_BROADCAST_WRITES          0x20000000u
