@@ -297,6 +297,8 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS
 static ULONGLONG g_FirstPresent;
 static ULONG g_Presents;
 static BOOLEAN g_Confirmed;
+static BOOLEAN g_PictureWanted;
+static ULONG g_PictureDumps;
 
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 {
@@ -304,6 +306,15 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     LiverpoolStagePresented(Device);
+    // The picture check (wddm.c WddmLiverpoolPictureDump): at the first present 20 s and 90 s into the start, on the
+    // full table, when Ps4GpuPictureDump is not 0 (the software key's twin in Parameters; hwtest.py sets it).
+    if (Device->FullWddm && g_PictureWanted && g_Presents != 0) {
+        const ULONGLONG since = KeQueryInterruptTime() - g_FirstPresent;
+        if ((g_PictureDumps == 0 && since > 200000000ull) || (g_PictureDumps == 1 && since > 900000000ull)) {
+            g_PictureDumps++;
+            WddmLiverpoolPictureDump(Device);
+        }
+    }
     if (g_Confirmed) return;
     now = KeQueryInterruptTime();
     if (g_Presents == 0) g_FirstPresent = now;
@@ -446,6 +457,8 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     Device->FullWddm = FALSE;
     g_FirstPresent = 0;
     g_Presents = 0;
+    g_PictureDumps = 0;
+    g_PictureWanted = GuardReadSetting(L"Ps4GpuPictureDump", 0) != 0;
     g_Confirmed = FALSE;
     ConnectorChildBegin(Device);
     StartHealthBegin(Device, FALSE);

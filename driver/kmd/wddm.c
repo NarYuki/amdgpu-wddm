@@ -10270,6 +10270,77 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
                  (toFlip ? "flipped surface" : "POST framebuffer"), mapFailed ? " (mapping failed, fell back)" : "");
 }
 
+// PS4 (Liverpool): the picture check. A 16x9 grid of pixels sampled from what the console really scans out (the
+// firmware framebuffer: CRTC0 keeps scanning the GOP surface, nothing here moves it), from the mapping the CPU blit
+// mirrors into, from the primary allocation dxgkrnl names, and from the source of the last blit. hwtest.py reads the
+// lines and tells "the source is flat" from "the blit never reaches the scan-out" from a wrong surface or format.
+// Read-only mappings of VRAM only; no register. Passive level (LiverpoolPresented).
+static void WddmPictureGrid(_In_z_ const char* Tag, _In_opt_ const UCHAR* Map, ULONG Width, ULONG Height, ULONG Pitch,
+                            SIZE_T Length)
+{
+    ULONG gx, gy;
+    if (Map == NULL || Width == 0 || Height == 0 || Pitch < Width * 4) {
+        GuardLog("liverpool: picture %s: not mapped", Tag);
+        return;
+    }
+    GuardLog("liverpool: picture %s: %ux%u pitch %u", Tag, Width, Height, Pitch);
+    for (gy = 0; gy < 9; gy++) {
+        ULONG px[16];
+        const ULONG y = (Height * (2 * gy + 1)) / 18;
+        for (gx = 0; gx < 16; gx++) {
+            const ULONG x = (Width * (2 * gx + 1)) / 32;
+            const SIZE_T at = (SIZE_T)y * Pitch + (SIZE_T)x * 4;
+            px[gx] = at + 4 <= Length ? *(volatile const ULONG*)(Map + at) : 0xDEADDEADu;
+        }
+        GuardLog("liverpool: picture %s row %u: %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X %06X",
+                 Tag, gy, px[0] & 0xFFFFFF, px[1] & 0xFFFFFF, px[2] & 0xFFFFFF, px[3] & 0xFFFFFF, px[4] & 0xFFFFFF,
+                 px[5] & 0xFFFFFF, px[6] & 0xFFFFFF, px[7] & 0xFFFFFF, px[8] & 0xFFFFFF, px[9] & 0xFFFFFF,
+                 px[10] & 0xFFFFFF, px[11] & 0xFFFFFF, px[12] & 0xFFFFFF, px[13] & 0xFFFFFF, px[14] & 0xFFFFFF,
+                 px[15] & 0xFFFFFF);
+    }
+}
+
+static void WddmPictureMapped(_In_ BC250_DEVICE* Device, _In_z_ const char* Tag, ULONGLONG Physical, ULONG Width,
+                              ULONG Height, ULONG Pitch)
+{
+    const SIZE_T bytes = (SIZE_T)Pitch * Height;
+    PHYSICAL_ADDRESS at;
+    PVOID map;
+    if (Physical == 0 || bytes == 0 || bytes > 0x4000000) { WddmPictureGrid(Tag, NULL, 0, 0, 0, 0); return; }
+    at.QuadPart = (LONGLONG)Physical;
+    map = VramMapCpuRange(Device, at, bytes, PAGE_READONLY);
+    GuardLog("liverpool: picture %s at physical 0x%llX", Tag, Physical);
+    WddmPictureGrid(Tag, (const UCHAR*)map, Width, Height, Pitch, bytes);
+    if (map != NULL) MmUnmapIoSpace(map, bytes);
+}
+
+void WddmLiverpoolPictureDump(_Inout_ BC250_DEVICE* Device)
+{
+    BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
+    const DXGK_DISPLAY_INFORMATION* post = Device->RuntimePostValid ? &Device->RuntimePost : &Device->Post;
+    const UCHAR* framebuffer = Device->RuntimePostValid ? Device->RuntimeFramebuffer : Device->Framebuffer;
+    const SIZE_T framebufferLength = Device->RuntimePostValid ? Device->RuntimeFramebufferLength : Device->FramebufferLength;
+    ULONGLONG primary = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    GuardLog("liverpool: picture: POST %ux%u pitch %u format %u physical 0x%llX, VRAM physical 0x%llX MC 0x%llX",
+             post->Width, post->Height, post->Pitch, (ULONG)post->ColorFormat, (ULONGLONG)post->PhysicAddress.QuadPart,
+             (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramMcBase);
+    WddmPictureGrid("blit-mirror", framebuffer, post->Width, post->Height, post->Pitch, framebufferLength);
+    WddmPictureMapped(Device, "scanout", (ULONGLONG)post->PhysicAddress.QuadPart, post->Width, post->Height, post->Pitch);
+    if (wddm != NULL && DcnTranslateCardAddress((ULONGLONG)wddm->PrimaryAddress.QuadPart, Device->VramMcBase,
+            (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramLength, &primary))
+        WddmPictureMapped(Device, "primary", primary, post->Width, post->Height, post->Pitch);
+    else
+        GuardLog("liverpool: picture primary: MC 0x%llX not in VRAM", wddm ? (ULONGLONG)wddm->PrimaryAddress.QuadPart : 0ull);
+    if (wddm != NULL && wddm->BlitSourceLast != 0)
+        WddmPictureMapped(Device, "blit-source", (ULONGLONG)wddm->BlitSourceLast, (ULONG)wddm->BlitWidthLast,
+                          (ULONG)wddm->BlitHeightLast, (ULONG)wddm->BlitPitchLast);
+    if (wddm != NULL)
+        GuardLog("liverpool: picture: blits %ld (to firmware %ld, to flip %ld, skipped %ld), last %ld rows",
+                 wddm->Blits, wddm->BlitsToFirmware, wddm->BlitsToFlip, wddm->BlitSkips, wddm->BlitRowsLast);
+}
+
 // The compatibility CPU path can run while a new sink is being detected.
 // Serialize its geometry and surface access with passive connector transactions;
 // high-IRQL Present calls retain the original no-copy result.

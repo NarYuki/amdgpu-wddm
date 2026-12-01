@@ -63,6 +63,8 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device);                   // pnp.c, the DP
 HANDLE PspFirmwareDirectory(void);
 // display.c: after a present reached the framebuffer; confirms the start for the boot-loop guard. PASSIVE_LEVEL.
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device);
+// wddm.c: the picture check of the full table (read-only samples of the scan-out, the primary and the blit source).
+void WddmLiverpoolPictureDump(_Inout_ BC250_DEVICE* Device);
 
 // ---- stage 2: the full WDDM table (liverpool_wddm.c) -----------------------------------------------------------
 //
