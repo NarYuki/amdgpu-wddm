@@ -78,3 +78,7 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
                             ULONGLONG FenceMc, ULONG Seq);
 void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device);     // liverpool_wddm.c, from the interrupt DPC
 void LiverpoolFullTableDisarm(void);    // liverpool_hw.c: after a failed full-table start
+// wddm.c's adapter reset on a Liverpool device (liverpool_wddm.c, gfx.c).
+BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value);
+BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);
+BOOLEAN GfxLiverpoolPagingRecover(_Inout_ BC250_DEVICE* Device);     // gfx.c: SDMA reset when node 1 did not retire

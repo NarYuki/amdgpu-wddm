@@ -200,3 +200,4 @@ NTSTATUS LvpPagingTest(_Inout_ LVP_HW* Hw);                 // level 7: copy, fi
 // ---- liverpool_sdma.c ------------------------------------------------------------------------------------------
 NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw);                  // level 5
 void LvpSdmaStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
+NTSTATUS LvpSdmaResume(_Inout_ LVP_HW* Hw);                 // halt, soft reset, microcode, rings from 0, run

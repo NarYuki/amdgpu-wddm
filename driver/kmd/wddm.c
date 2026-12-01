@@ -8994,6 +8994,11 @@ static void WddmAdapterSample(_In_ const BC250_DEVICE* Device, _Out_ BC250_ADAPT
     ULONG value;
 
     RtlZeroMemory(Sample, sizeof(*Sample));
+    // Liverpool (liverpool.h): the same witnesses at this chip's offsets, through its own BAR5 mapping.
+    if (Device->Liverpool) {
+        if (LiverpoolAdapterSample(Device, Sample->Value)) Sample->Read = (1u << BC250_ADAPTER_SAMPLE_REGISTERS) - 1u;
+        return;
+    }
     for (i = 0; i < BC250_ADAPTER_SAMPLE_REGISTERS; i++) {
         if (!NT_SUCCESS(MmioRead(Device, g_AdapterWitnessRegisters[i], &value))) continue;
         Sample->Value[i] = (unsigned)value;
@@ -9154,6 +9159,8 @@ static BOOLEAN WddmAdapterReset(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM
     }
 
     // 5. The witnesses: the rings from their fence memory, then three register samples about 1 ms apart.
+    // Liverpool: a paging job that did not retire is ended by an SDMA reset before the witnesses are read.
+    if (Device->Liverpool) (void)GfxLiverpoolPagingRecover(Device);
     GfxRingsRetired(Device, &rings, &sdmaRingInUse);
     for (i = 0; i < BC250_ADAPTER_SAMPLES; i++) {
         if (i != 0) {

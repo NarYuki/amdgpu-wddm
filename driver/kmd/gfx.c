@@ -1321,12 +1321,15 @@ static ULONG GfxSoftRecoverRing(_Inout_ BC250_DEVICE* Device, ULONG Vmid, BOOLEA
 ULONG GfxSoftRecover(_Inout_ BC250_DEVICE* Device, ULONG Vmid, _Out_ ULONG* Seq, _Out_ ULONG* Kills,
                      _Out_ ULONG* Micros)
 {
+    // Liverpool: no wave kill on GCN2 here (node 0 has no ring yet); nothing changed, the adapter reset follows.
+    if (Device->Liverpool) { *Seq = 0; *Kills = 0; *Micros = 0; return BC250_HANG_VERDICT_NOT_DRAINED; }
     return GfxSoftRecoverRing(Device, Vmid, FALSE, Seq, Kills, Micros);
 }
 
 ULONG GfxComputeSoftRecover(_Inout_ BC250_DEVICE* Device, ULONG Vmid, _Out_ ULONG* Seq, _Out_ ULONG* Kills,
                             _Out_ ULONG* Micros)
 {
+    if (Device->Liverpool) { *Seq = 0; *Kills = 0; *Micros = 0; return BC250_HANG_VERDICT_NOT_DRAINED; }
     return GfxSoftRecoverRing(Device, Vmid, TRUE, Seq, Kills, Micros);
 }
 // Stage 2 of the hang recovery (docs/design/queue-reset.md section 5). The shim's steps (bc250_gfx_reset_kcq and
@@ -1343,6 +1346,8 @@ C_ASSERT(BC250_QRESET_STEP_DONE == 8 && BC250_QRESET_STEP_WAVES > BC250_QRESET_S
 ULONG GfxQueueReset(_Inout_ BC250_DEVICE* Device, ULONG Vmid, BOOLEAN Compute, _Out_ ULONG* Step,
                     _Out_ ULONG* Micros)
 {
+    // Liverpool: no KIQ queue reset on GCN2; refused, nothing touched (the adapter reset handles it).
+    if (Device->Liverpool) { *Step = BC250_QRESET_STEP_SEQUENCE; *Micros = 0; return BC250_HANG_VERDICT_QUEUE_RESET_FAILED; }
     const char* ringName = Compute ? "compute" : "gfx";
     BC250_GFX* gfx;
     struct amdgpu_device* adev = NULL;
@@ -1509,6 +1514,8 @@ ULONG GfxQueueReset(_Inout_ BC250_DEVICE* Device, ULONG Vmid, BOOLEAN Compute, _
 // SDMA1 is not touched: it carries no WDDM node.
 ULONG GfxPagingQueueReset(_Inout_ BC250_DEVICE* Device, _Out_ ULONG* Step, _Out_ ULONG* Micros)
 {
+    // Liverpool: the SDMA reset of the paging node is GfxLiverpoolPagingRecover's, inside the adapter reset.
+    if (Device->Liverpool) { *Step = BC250_SDMA_QRESET_STEP_BASE; *Micros = 0; return BC250_HANG_VERDICT_QUEUE_RESET_FAILED; }
     BC250_GFX* gfx;
     struct amdgpu_device* adev = NULL;
     struct bc250_sdma_reset_receipt receipt;
@@ -1919,6 +1926,14 @@ BOOLEAN GfxReopenAfterAbort(_Inout_ BC250_DEVICE* Device)
     if (GfxAccessAcquire(Device) == NULL) return FALSE;
     gfx = (BC250_GFX*)Device->Gfx;
     adev = (gfx != NULL) ? gfx->SubmitAdev : NULL;
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL
+    // Liverpool: node 0 has no ring yet, so nothing of it is in flight: reopened as idle.
+    if (gfx != NULL && gfx->Liverpool != NULL) {
+        InterlockedExchange(&gfx->SubmitFailed, 0);
+        GfxAccessRelease(Device);
+        return TRUE;
+    }
+#endif
     if (gfx == NULL || adev == NULL) { GfxAccessRelease(Device); return FALSE; }
     pending = InterlockedCompareExchange(&gfx->SubmitInFlight, 0, 0);
     idle = pending == 0 ||
@@ -5102,6 +5117,31 @@ void GfxLiverpoolStop(_Inout_ BC250_DEVICE* Device)
         if (gfx->Liverpool != NULL) ExFreePoolWithTag(gfx->Liverpool, BC250_GFX_TAG);
         ExFreePoolWithTag(gfx, BC250_GFX_TAG);
     }
+}
+
+// The adapter reset (wddm.c): when the paging job in flight did not retire, reset SDMA (liverpool_wddm.c) and write
+// the job's sequence into its fence slot, so that the reset's fence advance and the retirement agree. PASSIVE_LEVEL,
+// node 1 closed by the caller. TRUE: nothing in flight (any more).
+BOOLEAN GfxLiverpoolPagingRecover(_Inout_ BC250_DEVICE* Device)
+{
+    BC250_GFX* gfx;
+    BOOLEAN ok = TRUE;
+
+    if (GfxAccessAcquire(Device) == NULL) return TRUE;
+    gfx = (BC250_GFX*)Device->Gfx;
+    if (gfx != NULL && gfx->Liverpool != NULL && InterlockedCompareExchange(&gfx->PagingSubmitInFlight, 0, 0) != 0 &&
+        !bc250_fence_reached((ULONG)bc250_sdma_fence_read(gfx->PagingDevicePtr, BC250_PAGING_FENCE_SLOT),
+                             gfx->PagingSubmitSeq)) {
+        ok = LiverpoolSdmaRecover(Device);
+        if (ok) {
+            *(volatile u32*)((char*)gfx->PagingDevicePtr->sdma.fence_mem.cpu + BC250_PAGING_FENCE_SLOT * 8u) =
+                gfx->PagingSubmitSeq;
+            KeMemoryBarrier();
+        }
+        GuardLog("gfx: liverpool paging seq %lu did not retire: SDMA reset %s", gfx->PagingSubmitSeq, ok ? "done" : "FAILED");
+    }
+    GfxAccessRelease(Device);
+    return ok;
 }
 
 // GfxSubmitPagingAccess's Liverpool half, with the in-flight claim already taken: gather the job's words, write them

@@ -61,13 +61,12 @@ static BOOLEAN SdmaSoftReset(_In_ LVP_HW* Hw)
     return TRUE;
 }
 
+static NTSTATUS SdmaRingTests(_Inout_ LVP_HW* Hw);
+
 NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw)
 {
-    static const ULONG rptrSlot[2] = { LVP_WB_SDMA0_RPTR, LVP_WB_SDMA1_RPTR };
-    static const ULONG testSlot[2] = { LVP_WB_SDMA0_TEST, LVP_WB_SDMA1_TEST };
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG i, j, offset, cntl, waited, value, packet[5];
-    ULONGLONG address;
+    ULONG i;
 
     if (!Hw->FwLoaded || Hw->WbData == NULL) return STATUS_INVALID_DEVICE_STATE;
     for (i = 0; i < 2 && NT_SUCCESS(status); i++) {
@@ -82,7 +81,22 @@ NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw)
     }
 
     // cik_sdma_load_microcode: both engines halted, then each microcode RAM.
+    status = LvpSdmaResume(Hw);
+    if (!NT_SUCCESS(status)) return status;
+    return SdmaRingTests(Hw);
+}
+
+// cik_sdma_start on rings that already exist: halt, the SRBM soft reset (a second microcode load in one boot needs
+// it), microcode, ring registers, unhalt. Used by the start above and by the adapter reset of the full table
+// (liverpool_wddm.c), which reuses the rings from position 0. PASSIVE_LEVEL.
+NTSTATUS LvpSdmaResume(_Inout_ LVP_HW* Hw)
+{
+    ULONG i, j, offset, cntl;
+    ULONGLONG address;
+    static const ULONG rptrSlot[2] = { LVP_WB_SDMA0_RPTR, LVP_WB_SDMA1_RPTR };
+
     Hw->SdmaTouched = TRUE;
+    Hw->SdmaRunning = FALSE;
     SdmaHalt(Hw);
     if (!SdmaSoftReset(Hw)) GuardLog("liverpool: sdma: note, SRBM_SOFT_RESET holds the display bit; no SDMA reset");
     SdmaHalt(Hw);
@@ -133,6 +147,15 @@ NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw)
         LvpWrite(Hw, LVP_mmSDMA0_F32_CNTL + offset, LvpRead(Hw, LVP_mmSDMA0_F32_CNTL + offset) & ~LVP_SDMA_F32_CNTL_HALT);
     }
     Hw->SdmaRunning = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SdmaRingTests(_Inout_ LVP_HW* Hw)
+{
+    static const ULONG rptrSlot[2] = { LVP_WB_SDMA0_RPTR, LVP_WB_SDMA1_RPTR };
+    static const ULONG testSlot[2] = { LVP_WB_SDMA0_TEST, LVP_WB_SDMA1_TEST };
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG i, offset, waited, value, packet[5];
 
     // cik_sdma_ring_test_ring, CHIP_LIVERPOOL.
     for (i = 0; i < 2; i++) {

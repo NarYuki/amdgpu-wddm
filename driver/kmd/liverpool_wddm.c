@@ -173,3 +173,45 @@ void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device)
              hw->PagingJobs, hw->PagingLargest, hw->PagingWrites, hw->PagingRefused, hw->IhSdmaTrap, fence, hw->IhEop,
              hw->IhOther, LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS));
 }
+
+// ---- the adapter reset of the full table (wddm.c WddmAdapterReset) -----------------------------------------------
+//
+// The witness registers of upstream's reset, read from this chip's own offsets. GUI_ACTIVE (GRBM_STATUS bit 31),
+// CP_BUSY (CP_STAT bit 31), CPC_BUSY (CP_CPC_STATUS bit 31) and SDMA0 IDLE (SDMA0_STATUS_REG bit 0) sit where
+// adapter_reset.h tests them on GFX10 as well. CIK has no RPTR_HI/WPTR_HI: they read 0. FALSE: BAR5 not mapped.
+#define LVP_mmCP_CPC_STATUS 0x2084u     // gfx_7_0_d.h
+BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value)
+{
+    LVP_HW* hw = Hw(Device);
+    if (hw == NULL || hw->Mmio == NULL) return FALSE;
+    Value[0] = LvpRead(hw, LVP_mmGRBM_STATUS);
+    Value[1] = LvpRead(hw, LVP_mmCP_STAT);
+    Value[2] = LvpRead(hw, LVP_mmCP_CPC_STATUS);
+    Value[3] = LvpRead(hw, LVP_mmSDMA0_STATUS_REG);
+    Value[4] = LvpRead(hw, LVP_mmSDMA0_GFX_RB_RPTR);
+    Value[5] = 0;
+    Value[6] = LvpRead(hw, LVP_mmSDMA0_GFX_RB_WPTR);
+    Value[7] = 0;
+    return TRUE;
+}
+
+// The paging engine did not retire its job: cik_sdma_soft_reset and a restart of both rings from position 0, the
+// trap enabled again. Only SDMA's SRBM bits (liverpool_sdma.c refuses when the display bit is set). PASSIVE_LEVEL,
+// with the paging node closed (GfxLiverpoolPagingRecover holds the ring lock around the pointer state).
+BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = Hw(Device);
+    NTSTATUS status;
+    ULONG before;
+
+    if (hw == NULL || hw->Mmio == NULL || !hw->PagingStarted) return FALSE;
+    before = LvpRead(hw, LVP_mmSDMA0_STATUS_REG);
+    LvpRingReset(&hw->Sdma[0]);
+    LvpRingReset(&hw->Sdma[1]);
+    status = LvpSdmaResume(hw);
+    if (NT_SUCCESS(status))
+        LvpWrite(hw, LVP_mmSDMA0_CNTL, LvpRead(hw, LVP_mmSDMA0_CNTL) | LVP_SDMA_CNTL_TRAP_ENABLE);
+    GuardLog("liverpool: wddm: SDMA reset for the adapter reset: status before 0x%08X, after 0x%08X, resume 0x%08X",
+             before, LvpRead(hw, LVP_mmSDMA0_STATUS_REG), (ULONG)status);
+    return NT_SUCCESS(status) && hw->SdmaRunning;
+}
