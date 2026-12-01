@@ -156,6 +156,8 @@ NTSTATUS GuardInit(_In_ PDRIVER_OBJECT DriverObject)
         GuardLog("keeplog: shared directory unavailable 0x%08X", (ULONG)status);
     }
     status = DriverStateInit(DriverObject);
+    // Liverpool: said, because the console UART is the only place a refused DriverEntry shows on that machine.
+    if (!NT_SUCCESS(status) && LiverpoolImage()) GuardLog("state: initialization failed 0x%08X", (ULONG)status);
     if (!NT_SUCCESS(status)) GuardCleanup();
     return status;
 }
