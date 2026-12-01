@@ -308,8 +308,12 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
     now = KeQueryInterruptTime();
     if (g_Presents == 0) g_FirstPresent = now;
     if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS) g_Presents++;
-    if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS ||
-        now - g_FirstPresent < (ULONGLONG)LIVERPOOL_CONFIRM_SECONDS * 10000000ull) return;
+    // 32 presents over 60 s, or, on a quiet desktop that presents only when something changes (the taskbar clock,
+    // once a minute), any present 120 s after the first: a reboot of an idle full-table desktop within minutes of
+    // the start must not read as a dead start (2026-12-02 02:59: the next boot fell back to display-only).
+    if (now - g_FirstPresent < (ULONGLONG)LIVERPOOL_CONFIRM_SECONDS * 10000000ull) return;
+    if (g_Presents < LIVERPOOL_CONFIRM_PRESENTS &&
+        now - g_FirstPresent < 2ull * LIVERPOOL_CONFIRM_SECONDS * 10000000ull) return;
     // Once per start, whatever the registry answers: a failed write leaves the count, which is the safe side.
     g_Confirmed = TRUE;
     GuardLog("liverpool: presents for %u s, confirming this start 0x%08X", LIVERPOOL_CONFIRM_SECONDS,
