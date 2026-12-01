@@ -284,6 +284,9 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
     InteropUnlock(s);
 
     *GpuPresent = (d.effective & BC250_INTEROP_BLIT) != 0;
+    // Liverpool (liverpool.h): the GPU present is a GFX IB on node 0, which has no ring there yet; a present it
+    // builds fails and dxgkrnl's timeout follows. The CPU blit (EnablePresentBlit) is the present of that device.
+    if (Device->Liverpool) *GpuPresent = FALSE;
     *CddInterop = (d.effective & BC250_INTEROP_CDD) != 0;
     if (d.persist_close)
         GuardLog("interop: the last boot died with the GPU DWM path in use (marker of boot %lu, this boot %lu): "
