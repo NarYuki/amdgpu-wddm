@@ -14,6 +14,7 @@
 //     HostedUmdPath       REG_SZ     test loader only, as CpuUmdPath; the shipped router loads the hosted UMD
 //                                    bc250d3d_zink.dll next to this DLL (32-bit router: HostedUmdPathWow)
 //     DwmForceCpu         REG_DWORD  kill switch: any value other than 0 (or any other type) sends every hosted
+//                                    (PS4: 2 = dwm.exe gets no UMD at all, E_NOTIMPL; HostedClients the CPU UMD)
 //                                    client to the CPU UMD; absent = 0
 //     RequireKmdSwitches  REG_DWORD  0 = ignore the KMD desktop switches; absent, 1 or any other value = require
 //                                    both of them
@@ -735,6 +736,13 @@ static HRESULT Forward(const char *entry, D3D10DDIARG_OPENADAPTER *args, size_t 
                    PublishRoute(exe, BC250_DESKTOP_ROUTE_GPU, hostedHr, recordWord, sizeof(recordWord)), kmd);
             return hostedHr;
         }
+    }
+    // PS4 (Liverpool): DwmForceCpu 2 gives dwm.exe no D3D UMD on this adapter at all (E_NOTIMPL, the answer of the
+    // stub UMD), so DWM composes as it did before the router was registered. The CPU UMD in dwm.exe made dxgkrnl
+    // time the adapter out after its context-less flips (2026-12-02 02:24); applications keep the CPU UMD.
+    if (d.reason == Reason::KillSwitch && c.force_cpu == 2 && !_wcsicmp(exe, L"dwm.exe")) {
+        OutputDebugStringA("bc250d3d_router: dwm.exe route=none reason=dwm-force-cpu-2 hr=80004001\n");
+        return E_NOTIMPL;
     }
     // The CPU compositor is reported before the CPU UMD opens the adapter, so that the textures of its windows are
     // created with the CPU view. TryGpu restored the caller's arguments, so the adapter callbacks are the runtime's.
