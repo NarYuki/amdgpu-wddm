@@ -14,7 +14,7 @@
 //     HostedUmdPath       REG_SZ     test loader only, as CpuUmdPath; the shipped router loads the hosted UMD
 //                                    bc250d3d_zink.dll next to this DLL (32-bit router: HostedUmdPathWow)
 //     DwmForceCpu         REG_DWORD  kill switch: any value other than 0 (or any other type) sends every hosted
-//                                    (PS4: 2 = dwm.exe gets no UMD at all, E_NOTIMPL; HostedClients the CPU UMD)
+//                                    (PS4: 2 = dwm.exe gets no UMD at all, E_NOTIMPL; HostedClients keep the hosted UMD)
 //                                    client to the CPU UMD; absent = 0
 //     RequireKmdSwitches  REG_DWORD  0 = ignore the KMD desktop switches; absent, 1 or any other value = require
 //                                    both of them
@@ -711,7 +711,9 @@ static HRESULT Forward(const char *entry, D3D10DDIARG_OPENADAPTER *args, size_t 
     wchar_t exeBuffer[PathChars];
     exeBuffer[0] = 0;
     const wchar_t *exe = ExeBase(exeBuffer, PathChars); // exeBuffer keeps the full image path
-    Decision d = Decide({exe, c.clients, c.force_cpu, c.require_switches, c.blit_on, c.interop_on});
+    // PS4: DwmForceCpu 2 concerns dwm.exe alone (below); a HostedClients entry still takes the hosted UMD.
+    const DWORD forceCpu = (c.force_cpu == 2 && _wcsicmp(exe, L"dwm.exe")) ? 0 : c.force_cpu;
+    Decision d = Decide({exe, c.clients, forceCpu, c.require_switches, c.blit_on, c.interop_on});
     if (d.reason == Reason::NotHostedClient) return ForwardApp(c, exeBuffer, exe, entry, args, tableBytes);
     if (d.route == Route::Hosted) {
         // PS4: the desktop reset gate (router-policy.h DesktopResetGate). OpenAdapter calls of one process are not
