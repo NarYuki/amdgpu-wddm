@@ -307,7 +307,7 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     LiverpoolStagePresented(Device);
     // The picture check (wddm.c WddmLiverpoolPictureDump): at the first present 20 s and 90 s into the start, on the
-    // full table, when Ps4GpuPictureDump is not 0 (the software key's twin in Parameters; hwtest.py sets it).
+    // full table, when the raw state value Ps4GpuPictureDump is not 0 (hwtest.py sets it).
     if (Device->FullWddm && g_PictureWanted && g_Presents != 0) {
         const ULONGLONG since = KeQueryInterruptTime() - g_FirstPresent;
         if ((g_PictureDumps == 0 && since > 200000000ull) || (g_PictureDumps == 1 && since > 900000000ull)) {
@@ -458,7 +458,11 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     g_FirstPresent = 0;
     g_Presents = 0;
     g_PictureDumps = 0;
-    g_PictureWanted = GuardReadSetting(L"Ps4GpuPictureDump", 0) != 0;
+    {
+        // A raw value of the state's Data key, like Ps4GpuFullTableArm: not a catalog setting (test only).
+        ULONG picture = 0;
+        g_PictureWanted = NT_SUCCESS(DriverStateRawNumber(L"Ps4GpuPictureDump", &picture)) && picture != 0;
+    }
     g_Confirmed = FALSE;
     ConnectorChildBegin(Device);
     StartHealthBegin(Device, FALSE);
