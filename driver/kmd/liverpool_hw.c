@@ -510,6 +510,24 @@ void LiverpoolStageConfirm(_Inout_ BC250_DEVICE* Device)
     GuardLog("liverpool: stage: level %lu confirmed healthy, crash record cleared", hw->Reached);
 }
 
+// The full table's TDR guard: the second adapter restart of one start disarms the full table, so that the next driver
+// load (a device restart, a reboot, a 0x116 or a power cycle) takes the display-only table. 2026-12-02 03:39: a full
+// table that ran into a TDR every ~10 s had confirmed its start first, stayed armed, and its warm reboot hung, so a
+// power cycle would have brought it straight back. PASSIVE_LEVEL (RestartFromTimeout).
+void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG n)
+{
+    ULONG arm = 0;
+    NTSTATUS status;
+
+    if (!Device->FullWddm || n != 2 || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (!NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_FULL_ARM, &arm))) return;
+    // The crash record under the armed value: what a start that died leaves. Every later DriverEntry stays on the
+    // display-only table until set-stage.cmd arms a new attempt (LvpEntryFullTable, LvpStageDecide).
+    status = RecordWrite(LVP_STAGE_FULL_TABLE, arm);
+    GuardLog("liverpool: %ld adapter restarts in this start: crash record written under arm 0x%08X (0x%08X), the next "
+             "driver loads are display-only", n, arm, (ULONG)status);
+}
+
 void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device)
 {
     LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;

@@ -9385,6 +9385,7 @@ static void WddmAdapterRestart(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM*
     WddmQueueReport(Wddm);
     InterlockedIncrement(&Wddm->AdapterRestarts);
     GuardRecordAdapterRestart();
+    if (Device->Liverpool) LiverpoolAdapterRestarted(Device, Wddm->AdapterRestarts);   // per start
 
     GuardLog("wddm: *** RestartFromTimeout after an S1 reset: %ld window call(s) ***", Wddm->WindowDdiCalls);
     for (n = 0; n < nodeCount; n++) {
