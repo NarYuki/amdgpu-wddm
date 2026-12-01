@@ -249,7 +249,10 @@ BOOLEAN LiverpoolEntryFullTable(void)
                            NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_TRYING_ARM, &recordArm));
     const BOOLEAN wanted = (BOOLEAN)LvpEntryFullTable(NT_SUCCESS(armStatus), arm, record, recordArm);
 
-    g_EntryFullTable = wanted && LVP_FULL_TABLE_BUILT;
+    const ULONG unconfirmed = GuardUnconfirmedStartCount();
+    g_EntryFullTable = wanted && LVP_FULL_TABLE_BUILT && unconfirmed == 0;
+    if (wanted && unconfirmed != 0)
+        GuardLog("liverpool: entry: %lu unconfirmed starts, full table not taken this load", unconfirmed);
     GuardLog("liverpool: entry: full table arm 0x%08X (0x%08X), crash record %s level 0x%lX arm 0x%08X: %s", arm,
              (ULONG)armStatus, record ? "present" : "absent", recordLevel, recordArm,
              g_EntryFullTable ? "FULL WDDM TABLE" :
@@ -346,7 +349,7 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
     if (decision.Died)
         GuardLog("liverpool: stage: level %lu died under arm 0x%08X; stage 0 until set-stage arms it again",
                  recordLevel & ~LVP_RECORD_HANDLED, recordArm);
-    if (requested > LVP_STAGE_MAX) GuardLog("liverpool: stage: level %lu is not known, stage 0", requested);
+    if (requested > LVP_STAGE_MAX && !(g_EntryFullTable && requested == LVP_STAGE_FULL_TABLE)) GuardLog("liverpool: stage: level %lu is not known, stage 0", requested);
     if (decision.Level == 0) return;
 
     if (hw == NULL) {

@@ -753,6 +753,8 @@ void GuardCleanup(void);
 void GuardStage(BC250_STAGE Stage);
 BC250_STAGE GuardLastStage(void);
 NTSTATUS GuardCheckAndCountStart(BOOLEAN RequireDurable); // full table needs a durably recorded start
+ULONG GuardUnconfirmedStartCount(void);     // Liverpool: the count, PASSIVE_LEVEL
+void GuardResetUnconfirmedStarts(void);     // Liverpool: back to 0 before a stage 0 start the guard refused
 void GuardMarkStopUnconfirmed(void);        // a remove after an unconfirmed GPU stop: refuse starts until reboot
 BOOLEAN GuardStopUnconfirmedThisBoot(void);  // TRUE when an earlier image of this boot left that mark
 void GuardReleaseStart(void);       // orderly stop of a started device: give the count back in a confirmed boot (BD-090)

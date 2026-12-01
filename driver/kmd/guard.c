@@ -2048,3 +2048,26 @@ void GuardRecordStopDone(void)
     if (!NT_SUCCESS(first)) GuardLog("stop record: finish failed 0x%08X",first);
 }
 
+
+// Liverpool (liverpool.h): the boot-loop guard's count, read and reset. A refused start leaves the console without
+// any display driver, which is worse than the display-only stage 0 the guard is there to protect; a Liverpool image
+// answers a refusal with stage 0 instead (liverpool.c) and keeps the full table away from a count that is not 0
+// (liverpool_hw.c LiverpoolEntryFullTable). PASSIVE_LEVEL.
+ULONG GuardUnconfirmedStartCount(void)
+{
+    HANDLE key;
+    ULONG starts = 0;
+    if (!NT_SUCCESS(OpenParameters(&key))) return 0;
+    if (!NT_SUCCESS(ReadDword(key, L"UnconfirmedStarts", &starts))) starts = 0;
+    ZwClose(key);
+    return starts;
+}
+
+void GuardResetUnconfirmedStarts(void)
+{
+    HANDLE key;
+    if (!NT_SUCCESS(OpenParameters(&key))) return;
+    (void)WriteDword(key, L"UnconfirmedStarts", 0);
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+}

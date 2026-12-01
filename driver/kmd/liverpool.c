@@ -354,11 +354,17 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     // The boot-loop guard, durable: counted and flushed before the first thing that could take the machine down.
     status = GuardCheckAndCountStart(TRUE);
     if (!NT_SUCCESS(status)) {
-        LiverpoolStageStop(Device);     // nothing ran: the record of this start goes
+        // A refused start would leave the console with no display at all. Stage 0 is the safe state the guard
+        // exists for: no engine, no register written. The stage request is dropped for this start, the count
+        // starts over, and the start goes on as stage 0. On the full table (which DriverEntry only takes with a
+        // count of 0) there is no stage 0; it starts as it is, once, and the record keeps the next load off it.
+        LiverpoolStageStop(Device);
         GuardStage(StageRefusedByGuard);
-        GuardStartStep(L"BootLoopGuard");
-        GuardRecordStartRefused(status);
-        return status;
+        GuardLog("liverpool: guard refused the start (0x%08X): count reset, this start runs as stage 0", (ULONG)status);
+        GuardResetUnconfirmedStarts();
+        status = GuardCheckAndCountStart(TRUE);
+        if (!NT_SUCCESS(status)) GuardLog("liverpool: guard still refuses (0x%08X), starting regardless", (ULONG)status);
+        status = STATUS_SUCCESS;
     }
     GuardStage(StageStartGuardPassed);
 
