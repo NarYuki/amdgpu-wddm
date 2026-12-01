@@ -4493,8 +4493,8 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
     //      the effect of the page size from the effect of the layout.
     {
         const ULONG asked = GuardReadSetting(L"LargePages", 0);
-        Device->LargePageLayout = (asked == 1 || asked == 2);
-        Device->LargePages = (asked == 1);
+        Device->LargePageLayout = (asked == 1 || asked == 2) && !Device->Liverpool;
+        Device->LargePages = (asked == 1) && !Device->Liverpool;      // GMC v7 maps no large page here
         GuardLog("wddm: LargePages %lu: %s", asked, Device->LargePages ? "large VRAM pages on the aligned layout" :
                  (Device->LargePageLayout ? "aligned layout, 4 KB mappings" : "off"));
     }
@@ -5825,6 +5825,14 @@ static NTSTATUS WddmGpuMmuCaps(_In_ const BC250_DEVICE* Device, _In_ const DXGKA
     caps->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_GPU_PHYSICAL;
     caps->VirtualAddressBitCount = BC250_WDDM_VA_BITS;
     caps->PageTableLevelCount = BC250_WDDM_LEVEL_COUNT;
+    // Liverpool: GMC v7 walks two levels (liverpool.h LVP_VM_*); no PRT terminal, no large pages.
+    if (Device->Liverpool) {
+        caps->VirtualAddressBitCount = LVP_VM_VA_BITS;
+        caps->PageTableLevelCount = LVP_VM_LEVELS;
+        caps->ZeroInPteSupported = 0;
+        caps->LargePageSupported = 0;
+        return STATUS_SUCCESS;
+    }
     caps->LeafPageTableSizeFor64KPagesInBytes = 0;      // stage A declares no 64 KB pages on the segment
     // "All levels of page tables, except the leaf one, support large pages": vidmm.c maps level 1 (2 MiB) and
     // level 2 (1 GiB). Level 3 would need a 512 GiB allocation, which no segment here can hold. Large pages in
@@ -5868,11 +5876,19 @@ static NTSTATUS WddmPageTableLevelDesc(_In_ const BC250_DEVICE* Device, _In_ con
 
     if (Query->InputDataSize < sizeof(*in) || in == NULL) return STATUS_INVALID_PARAMETER;
     if (Query->OutputDataSize < sizeof(*desc) || desc == NULL) return STATUS_BUFFER_TOO_SMALL;
-    if (in->LevelIndex >= BC250_WDDM_LEVEL_COUNT) return STATUS_INVALID_PARAMETER;
+    if (in->LevelIndex >= (Device->Liverpool ? LVP_VM_LEVELS : BC250_WDDM_LEVEL_COUNT)) return STATUS_INVALID_PARAMETER;
 
     RtlZeroMemory(desc, Query->OutputDataSize);
     desc->PageTableIndexBitCount = BC250_WDDM_LEVEL_BITS;
     desc->PageTableSizeInBytes = BC250_WDDM_PAGE_TABLE_BYTES;
+    // Liverpool: level 0 is the leaf (dxgmms2 numbers from the leaf, vidmm.c), level 1 the root of GMC v7.
+    if (Device->Liverpool && in->LevelIndex == LVP_VM_LEVELS - 1) {
+        desc->PageTableIndexBitCount = LVP_VM_ROOT_BITS;
+        desc->PageTableSizeInBytes = LVP_VM_ROOT_ENTRIES * BC250_WDDM_PTE_BYTES;
+    }
+    if (Device->Liverpool && WddmAnswersLogged(Device))
+        GuardLog("wddm: liverpool: level %u: %u index bits, %u bytes", in->LevelIndex, desc->PageTableIndexBitCount,
+                 (ULONG)desc->PageTableSizeInBytes);
     desc->PageTableAlignmentInBytes = 0;                // 0 means the page size of the memory segment
     if (WddmMemoryLayout(Device, &offset, &length, &tableOffset, &tableLength))
     {
@@ -6378,9 +6394,11 @@ static SIZE_T Bc250WddmGetRootPageTableSize(_In_ const HANDLE hAdapter, _Inout_ 
     // The root level of the declared layout is one page of BC250_WDDM_PTES_PER_LEVEL entries, whatever was asked
     // for; NumberOfPte is in and out, so the answer is written back.
     pArgs->NumberOfPte = BC250_WDDM_PTES_PER_LEVEL;
+    // Liverpool: the whole GMC v7 directory, whatever was asked (VM_CONTEXTn_PAGE_TABLE_END_ADDR covers all of it).
+    if (wddm != NULL && ((BC250_DEVICE*)hAdapter)->Liverpool) pArgs->NumberOfPte = LVP_VM_ROOT_ENTRIES;
     if (WddmFirstCalls(wddm, WddmDdiGetRootPageTableSize))
         GuardLog("wddm: GetRootPageTableSize asked %u, answered %u entries", requested, pArgs->NumberOfPte);
-    return (SIZE_T)BC250_WDDM_PAGE_TABLE_BYTES;
+    return (SIZE_T)pArgs->NumberOfPte * BC250_WDDM_PTE_BYTES;
 }
 
 static DXGKDDI_SETROOTPAGETABLE Bc250WddmSetRootPageTable;

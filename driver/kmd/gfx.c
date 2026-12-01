@@ -4710,7 +4710,8 @@ NTSTATUS GfxPagingBuildUpdate(_Inout_ BC250_DEVICE* Device,
     int result;
     NTSTATUS status = STATUS_SUCCESS;
     *DwordsWritten = 0; *NextEntry = StartEntry; *Unsupported = BC250PagingSupported;
-    if (Update == NULL || Update->NumPageTableEntries == 0 || Update->NumPageTableEntries > 512 ||
+    if (Update == NULL || Update->NumPageTableEntries == 0 ||
+        Update->NumPageTableEntries > (Device->Liverpool ? LVP_VM_ROOT_ENTRIES : 512u) ||
         StartEntry >= Update->NumPageTableEntries || DmaBuffer == NULL ||
         (DmaBufferOffset & 3u) != 0 || DmaBufferOffset > BC250_GFX_PAGING_BUFFER_BYTES)
         return STATUS_INVALID_PARAMETER;

@@ -21,6 +21,14 @@ static __inline BOOLEAN LiverpoolImage(void)
 #endif
 }
 
+// The GPU virtual address space a Liverpool process gets (GMC v7, amdgpu_vm on CIK with block size 9): a root of
+// LVP_VM_ROOT_ENTRIES directory entries, each naming a 512-entry leaf table of 4 KiB pages (2 MiB). 36 bits = 64 GiB;
+// GMC v7 goes to 40 bits, but every root costs 8 bytes per 2 MiB and lives in the table segment.
+#define LVP_VM_LEVELS        2u
+#define LVP_VM_ROOT_BITS     15u
+#define LVP_VM_ROOT_ENTRIES  (1u << LVP_VM_ROOT_BITS)
+#define LVP_VM_VA_BITS       (12u + 9u + LVP_VM_ROOT_BITS)
+
 #define LIVERPOOL_PCI_ID 0x99231002ul           // configuration dword 0: vendor 1002 low, device 9923 high
 
 // guard.c: the value a setting reads as on a Liverpool image, whatever the registry holds. TRUE when the name is

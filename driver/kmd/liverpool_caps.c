@@ -17,7 +17,7 @@ C_ASSERT(sizeof(struct bc250_umd_private) == UMD_CAPS_BYTES);
 C_ASSERT(FIELD_OFFSET(struct bc250_umd_private, memory.vram.total_heap_size) == UMD_CAPS_VRAM_TOTAL_OFFSET);
 C_ASSERT(FIELD_OFFSET(struct bc250_umd_private, submittable_node_mask) == UMD_CAPS_SUBMITTABLE_NODE_MASK_OFFSET);
 
-#define LVP_CAPS_VA_MAX         (1ull << 40)        // GMC v7: 40 bit GPU virtual addresses
+#define LVP_CAPS_VA_MAX         (1ull << LVP_VM_VA_BITS)    // the GpuMmu caps (wddm.c): 64 GiB
 #define LVP_CAPS_GFX_IBS        192u                // Mesa's GFX7 default; the ring takes more
 
 static ULONG Popcount(ULONG v)

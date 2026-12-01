@@ -80,9 +80,57 @@ typedef struct _BC250_VIDMM {
     volatile LONG64 RefusedLarge[BC250_VIDMM_LEVELS];
     volatile LONG GpuRefused;
     volatile LONG Roots;
+    // Liverpool (GMC v7): two levels, a 512-entry leaf and a root of LVP_VM_ROOT_ENTRIES (liverpool_vm.h), and the
+    // entries in the GMC v7 format (VidMmGmc7Entry). Levels is 4 on every other device.
+    BOOLEAN Gmc7;
+    UINT Levels;
 } BC250_VIDMM;
 
 static BC250_VIDMM g_VidMm;
+
+// Entries in a table of Level, and the bits of GPU virtual address the hierarchy translates.
+static UINT VidMmEntries(UINT Level)
+{
+    return (g_VidMm.Gmc7 && Level + 1 == g_VidMm.Levels) ? LVP_VM_ROOT_ENTRIES : BC250_VIDMM_PTES;
+}
+static UINT VidMmVaBits(void)
+{
+    return g_VidMm.Gmc7 ? LVP_VM_VA_BITS : PAGE_SHIFT + 9 * BC250_VIDMM_LEVELS;
+}
+// gmc_v7_0 / amdgpu_vm on CIK: a leaf entry is the 40 bit address and the flags in bits 6:0 (VALID, SYSTEM,
+// SNOOPED, EXECUTABLE, READABLE, WRITEABLE); no MTYPE field (bits 50:48 on GFX10) and no fragment here. A directory
+// entry is the address of the leaf table and VALID, nothing else (amdgpu_gmc_get_pde_for_bo on CIK).
+static ULONGLONG VidMmGmc7Entry(UINT Level, ULONGLONG Entry)
+{
+    if (!g_VidMm.Gmc7) return Entry;
+    if (Level == 0) return Entry & 0x000000FFFFFFF07Full;
+    return (Entry & 1ull) ? ((Entry & 0x000000FFFFFFF000ull) | 1ull) : 0;
+}
+// The logical shadow keeps 512-entry pages: a root of more entries is several of them, back to back.
+static int VidMmShadowCanApply(ULONGLONG Table, UINT First, UINT Count, int Register)
+{
+    while (Count) {
+        UINT n = 512u - (First & 511u), r;
+        if (n > Count) n = Count;
+        r = PagingPtShadowCanApply(&g_VidMm.Shadow, Table + (ULONGLONG)(First >> 9) * PAGE_SIZE, First & 511u, n, Register);
+        if (r != PAGING_PT_OK) return r;
+        First += n; Count -= n;
+    }
+    return PAGING_PT_OK;
+}
+static int VidMmShadowApply(ULONGLONG Table, UINT First, UINT Count, const ULONGLONG* Entries, int Register)
+{
+    int result = PAGING_PT_OK;
+    while (Count) {
+        UINT n = 512u - (First & 511u), r;
+        if (n > Count) n = Count;
+        r = (UINT)PagingPtShadowApply(&g_VidMm.Shadow, Table + (ULONGLONG)(First >> 9) * PAGE_SIZE, First & 511u, n,
+                                      Entries, Register);
+        if (r != PAGING_PT_OK) result = (int)r;
+        Entries += n; First += n; Count -= n;
+    }
+    return result;
+}
 
 // dxgmms2 numbers the levels from the leaf: level 0 names pages, everything above names a lower table
 // (bc250_pte.h question 3; the GPU virtual address page of the WDK documentation), or with LargePage the memory
@@ -130,6 +178,8 @@ NTSTATUS VidMmStartLayout(_In_ const BC250_DEVICE* Device, ULONGLONG SegmentOffs
         return STATUS_INVALID_PARAMETER;
     // SegmentMapping covers table storage only. Application leaf addresses are
     // independently bounded by Pte.vram_base/vram_size below.
+    g_VidMm.Gmc7 = Device->Liverpool;
+    g_VidMm.Levels = Device->Liverpool ? LVP_VM_LEVELS : BC250_VIDMM_LEVELS;
     g_VidMm.SegmentPhysical = (ULONGLONG)Device->VramPhysical.QuadPart + TableOffset;
     g_VidMm.SegmentLength = TableLength;
     // Settled by E18 run 001: PageAddress is a page frame number (a level 1 entry 0x1FD732 names the level 0 table at
@@ -163,7 +213,7 @@ NTSTATUS VidMmStartLayout(_In_ const BC250_DEVICE* Device, ULONGLONG SegmentOffs
     // DMA. Establish the bounded table extent once at start.
     if (g_VidMm.Write) {
         PHYSICAL_ADDRESS physical;
-        unsigned tables=PagingPtShadowTableCount(BC250_VIDMM_PAGING_VA_BYTES,BC250_VIDMM_LEVELS);
+        unsigned tables=PagingPtShadowTableCount(BC250_VIDMM_PAGING_VA_BYTES,g_VidMm.Levels);
         unsigned slots=tables*2u+1u; // <=50% occupancy; no growth during paging callbacks
         PAGING_PT_SHADOW_SLOT* storage;
         if (tables==0) return STATUS_INVALID_PARAMETER;
@@ -397,10 +447,11 @@ static NTSTATUS VidMmUpdatePageTableLocked(_In_ const DXGK_BUILDPAGINGBUFFER_UPD
     level = Update->PageTableLevel;
     cpu = Update->UpdateMode == DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
     tableOffset = cpu ? 0 : Update->PageTableAddress.GpuPhysical.SegmentOffset;
-    if (level >= BC250_VIDMM_LEVELS || Update->Flags.Use64KBPages ||
+    if (level >= vm->Levels || Update->Flags.Use64KBPages ||
         Update->pPageTableEntries == NULL || Update->NumPageTableEntries == 0 ||
-        Update->StartIndex >= BC250_VIDMM_PTES ||
-        Update->NumPageTableEntries > BC250_VIDMM_PTES - Update->StartIndex ||
+        Update->StartIndex >= VidMmEntries(level) ||
+        Update->NumPageTableEntries > VidMmEntries(level) - Update->StartIndex ||
+        Update->NumPageTableEntries > BC250_VIDMM_PTES ||
         (cpu ? (Update->PageTableAddress.CpuVirtual == NULL ||
                 ((ULONG_PTR)Update->PageTableAddress.CpuVirtual & (PAGE_SIZE-1)) != 0) :
                (Update->UpdateMode != DXGK_PAGETABLEUPDATE_GPU_PHYSICAL ||
@@ -420,6 +471,7 @@ static NTSTATUS VidMmUpdatePageTableLocked(_In_ const DXGK_BUILDPAGINGBUFFER_UPD
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
+            entries[i] = VidMmGmc7Entry(level, entries[i]);
             InterlockedIncrement64(&vm->Entries[level]);
             if (pte->Flags & BC250_DXGK_PTE_VALID) InterlockedIncrement64(&vm->Valid[level]);
         }
@@ -440,8 +492,8 @@ static NTSTATUS VidMmUpdatePageTableLocked(_In_ const DXGK_BUILDPAGINGBUFFER_UPD
                 if ((tablePhysical & (PAGE_SIZE-1))!=0 || tablePhysical<vm->SegmentPhysical ||
                     tablePhysical-vm->SegmentPhysical>vm->SegmentLength-PAGE_SIZE)
                     shadowStatus=PAGING_PT_INVALID;
-                else shadowStatus=PagingPtShadowCanApply(&vm->Shadow,tablePhysical,Update->StartIndex,
-                                                        Update->NumPageTableEntries,cpu);
+                else shadowStatus=VidMmShadowCanApply(tablePhysical,Update->StartIndex,
+                                                      Update->NumPageTableEntries,cpu);
                 // CPU_VIRTUAL is paging-process initialization. An unregistered
                 // GPU_PHYSICAL bootstrap table belongs to another process.
                 if (shadowStatus!=PAGING_PT_OK && !(shadowStatus==PAGING_PT_MISSING && !cpu)) {
@@ -468,8 +520,8 @@ static NTSTATUS VidMmUpdatePageTableLocked(_In_ const DXGK_BUILDPAGINGBUFFER_UPD
                 }
                 KeMemoryBarrier();
                 if (shadowStatus==PAGING_PT_OK)
-                    (void)PagingPtShadowApply(&vm->Shadow,tablePhysical,Update->StartIndex,
-                                             Update->NumPageTableEntries,entries,cpu);
+                    (void)VidMmShadowApply(tablePhysical,Update->StartIndex,
+                                           Update->NumPageTableEntries,entries,cpu);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -523,10 +575,10 @@ BOOLEAN VidMmEncodePageTable(_In_ const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE* 
     ULONGLONG table;
     if (Update == NULL || Entries == NULL || Physical == NULL ||
         Update->UpdateMode != DXGK_PAGETABLEUPDATE_GPU_PHYSICAL ||
-        Update->PageTableLevel >= BC250_VIDMM_LEVELS || Update->Flags.Use64KBPages ||
+        Update->PageTableLevel >= vm->Levels || Update->Flags.Use64KBPages ||
         Update->pPageTableEntries == NULL || Update->NumPageTableEntries == 0 ||
-        Update->StartIndex >= BC250_VIDMM_PTES ||
-        Update->NumPageTableEntries > BC250_VIDMM_PTES - Update->StartIndex ||
+        Update->StartIndex >= VidMmEntries(Update->PageTableLevel) ||
+        Update->NumPageTableEntries > VidMmEntries(Update->PageTableLevel) - Update->StartIndex ||
         Start > Update->NumPageTableEntries || Count == 0 || Count > Update->NumPageTableEntries - Start ||
         !VidMmRootPhysical(&Update->PageTableAddress.GpuPhysical,&table)) return FALSE;
     for (i = 0; i < Update->NumPageTableEntries; i++) {
@@ -537,7 +589,7 @@ BOOLEAN VidMmEncodePageTable(_In_ const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE* 
             VidMmNoteRefusal(Update,pte,TRUE);
             return FALSE;
         }
-        if (i >= Start && i - Start < Count) Entries[i - Start] = entry;
+        if (i >= Start && i - Start < Count) Entries[i - Start] = VidMmGmc7Entry(Update->PageTableLevel, entry);
     }
     VidMmCountEncoding(Update,Start,Count,Entries);
     *Physical = table + ((ULONGLONG)Update->StartIndex + Start) * sizeof(ULONGLONG);
@@ -558,7 +610,7 @@ NTSTATUS VidMmCommitPagingUpdate(_In_ const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETAB
     if (!vm->Ready || !vm->Write || vm->Shadow.Slots==NULL) status=STATUS_DEVICE_NOT_READY;
     else if (!VidMmEncodePageTable(Update,Start,Count,&physical,vm->CpuEntries)) status=STATUS_INVALID_PARAMETER;
     else {
-        result=PagingPtShadowApply(&vm->Shadow,physical & ~(ULONGLONG)(PAGE_SIZE-1),
+        result=VidMmShadowApply(physical & ~(ULONGLONG)(PAGE_SIZE-1),
             (unsigned)((physical & (PAGE_SIZE-1))/sizeof(ULONGLONG)),Count,vm->CpuEntries,0);
         // Only pinned paging-process tables were registered during CPU initialization.
         // Ordinary process updates intentionally have no entry in this logical view.
@@ -701,14 +753,17 @@ static BOOLEAN VidMmTranslateViewLocked(ULONGLONG RootPhysical, ULONGLONG Va, _O
     *Physical = 0;
     *System = FALSE;
     if (!vm->Ready || !vm->Write || (Logical ? vm->Shadow.Slots==NULL : vm->SegmentMapping==NULL) || vm->SegmentLength < PAGE_SIZE || RootPhysical == 0 ||
-        (Va >> (PAGE_SHIFT + 9 * BC250_VIDMM_LEVELS)) != 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        (Va >> VidMmVaBits()) != 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return FALSE;
-    for (level = BC250_VIDMM_LEVELS - 1; level >= 0; level--)
+    for (level = (int)vm->Levels - 1; level >= 0; level--)
     {
         struct bc250_pte_fields fields;
         volatile ULONGLONG* page;
         ULONGLONG entry;
-        UINT index = (UINT)((Va >> (PAGE_SHIFT + 9 * level)) & (BC250_VIDMM_PTES - 1));
+        UINT index = (UINT)((Va >> (PAGE_SHIFT + 9 * level)) & (VidMmEntries((UINT)level) - 1));
+
+        table += (ULONGLONG)(index >> 9) * PAGE_SIZE;     // a root of more than 512 entries (Liverpool)
+        index &= BC250_VIDMM_PTES - 1;
 
         if ((table & (PAGE_SIZE - 1)) != 0 || table < vm->SegmentPhysical || table > vm->SegmentPhysical + vm->SegmentLength - PAGE_SIZE)
             return FALSE;
@@ -805,14 +860,17 @@ static BOOLEAN VidMmProbeIbLocked(ULONGLONG RootPhysical, ULONGLONG Va, _Out_ UL
     *System = FALSE;
     for (i = 0; i < BC250_IB_PROBE_DWORDS; i++) Dwords[i] = 0;
     if (!vm->Ready || !vm->Write || vm->SegmentMapping==NULL || vm->SegmentLength < PAGE_SIZE || RootPhysical == 0 ||
-        (Va >> (PAGE_SHIFT + 9 * BC250_VIDMM_LEVELS)) != 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        (Va >> VidMmVaBits()) != 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return FALSE;
-    for (level = BC250_VIDMM_LEVELS - 1; level >= 0; level--)
+    for (level = (int)vm->Levels - 1; level >= 0; level--)
     {
         struct bc250_pte_fields fields;
         volatile ULONGLONG* page;
         ULONGLONG entry;
-        UINT index = (UINT)((Va >> (PAGE_SHIFT + 9 * level)) & (BC250_VIDMM_PTES - 1));
+        UINT index = (UINT)((Va >> (PAGE_SHIFT + 9 * level)) & (VidMmEntries((UINT)level) - 1));
+
+        table += (ULONGLONG)(index >> 9) * PAGE_SIZE;     // a root of more than 512 entries (Liverpool)
+        index &= BC250_VIDMM_PTES - 1;
 
         if ((table & (PAGE_SIZE - 1)) != 0 || table < vm->SegmentPhysical ||
             table > vm->SegmentPhysical + vm->SegmentLength - PAGE_SIZE)
@@ -881,7 +939,7 @@ void VidMmSummary(void)
     UINT level, segment;
 
     if (!vm->Ready) { GuardLog("vidmm summary: not running"); return; }
-    for (level = 0; level < BC250_VIDMM_LEVELS; level++)
+    for (level = 0; level < vm->Levels; level++)
         GuardLog("vidmm summary: level %u: %ld calls, %lld entries, %lld valid", level, vm->Calls[level],
                  vm->Entries[level], vm->Valid[level]);
     for (segment = 0; segment < BC250_VIDMM_SEGMENT_IDS; segment++)
