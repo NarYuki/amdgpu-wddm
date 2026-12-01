@@ -383,6 +383,7 @@ static __inline int LvpFwParse(const unsigned char* Data, LVP_U32 Bytes, LVP_U32
 // (liverpool_hw.c says where both live). The record holds the level that was being tried and the arm value it was
 // tried under; set-stage.cmd writes a new arm value, which is how the owner asks for another attempt.
 #define LVP_STAGE_MAX 7u
+#define LVP_STAGE_FULL_TABLE 8u         // the level that asks for the full WDDM table instead of a bring-up level
 #define LVP_RECORD_HANDLED 0x100u       // in the record's level: a later start has already answered this attempt
 
 typedef struct _LVP_STAGE_DECISION {
@@ -390,6 +391,13 @@ typedef struct _LVP_STAGE_DECISION {
     int Died;                   // an attempt under the same arm value never reached its confirmation
     int FirstAfterDeath;        // and this is the first start to see that
 } LVP_STAGE_DECISION;
+
+// DriverEntry's choice of the DDI table. The full table is taken when a display-only start armed it (ArmPresent, under
+// arm value Arm) and no record says that an attempt under that same arm value died.
+static __inline int LvpEntryFullTable(int ArmPresent, LVP_U32 Arm, int RecordPresent, LVP_U32 RecordArm)
+{
+    return ArmPresent && !(RecordPresent && RecordArm == Arm);
+}
 
 static __inline LVP_STAGE_DECISION LvpStageDecide(LVP_U32 Requested, LVP_U32 Arm, int RecordPresent,
                                                   LVP_U32 RecordLevel, LVP_U32 RecordArm)

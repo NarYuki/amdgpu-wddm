@@ -44,6 +44,8 @@ void LiverpoolStageQuiesce(_Inout_ BC250_DEVICE* Device);       // DxgkDdiResetD
 void LiverpoolStageConfirm(_Inout_ BC250_DEVICE* Device);       // the start is healthy: record cleared
 void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device);
 void LiverpoolStageRemove(_Inout_ BC250_DEVICE* Device);
+// wddm.c, in DriverEntry: TRUE when this load takes the full WDDM table (liverpool_hw.c says when).
+BOOLEAN LiverpoolEntryFullTable(void);
 BOOLEAN LiverpoolInterrupt(_In_ BC250_DEVICE* Device);          // pnp.c, the interrupt routine
 void LiverpoolDpc(_In_ BC250_DEVICE* Device);                   // pnp.c, the DPC routine
 // psp.c: the directory of this driver image, as the operating system handed it over in DriverEntry.

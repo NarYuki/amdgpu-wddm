@@ -28,6 +28,12 @@
 #define LVP_VALUE_ARM        L"Ps4GpuStageArm"
 #define LVP_VALUE_TRYING     L"Ps4GpuStageTrying"
 #define LVP_VALUE_TRYING_ARM L"Ps4GpuStageTryingArm"
+#define LVP_VALUE_FULL_ARM   L"Ps4GpuFullTableArm"
+// 0 while the full WDDM table has no Liverpool implementation behind it: the table is then armed, decided and
+// logged exactly as it will be, and the load stays on the display-only table.
+#ifndef LVP_FULL_TABLE_BUILT
+#define LVP_FULL_TABLE_BUILT 0
+#endif
 #define LVP_MMIO_MIN_BYTES   0x40000u       // GRBM_GFX_INDEX is at byte 0x30800
 
 // ---- BAR5 ------------------------------------------------------------------------------------------------------
@@ -219,6 +225,58 @@ static void RecordClear(void)
     ZwClose(key);
 }
 
+// ---- the DDI table -----------------------------------------------------------------------------------------------
+//
+// dxgkrnl gets its DDI table in DriverEntry, before any device and so before the software key with Ps4GpuStage can
+// be read. Level 8 (LVP_STAGE_FULL_TABLE) therefore takes two loads. A start on the display-only table that finds
+// level 8 requested writes the request's arm value as Ps4GpuFullTableArm into the persistent state and changes
+// nothing else; the next DriverEntry reads it and takes the full table. A request below 8 removes the value again, so
+// the load after that is back on the display-only table; install.ps1 removes it as well. The crash record is the one
+// of the levels: a full-table start writes it before it touches anything, and a DriverEntry that finds it under the
+// armed arm value stays on the display-only table, at every load, until set-stage.cmd arms a new attempt.
+static BOOLEAN g_EntryFullTable;
+
+BOOLEAN LiverpoolEntryFullTable(void)
+{
+    ULONG arm = 0, recordLevel = 0, recordArm = 0;
+    const NTSTATUS armStatus = DriverStateRawNumber(LVP_VALUE_FULL_ARM, &arm);
+    const BOOLEAN record = NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_TRYING, &recordLevel)) &&
+                           NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_TRYING_ARM, &recordArm));
+    const BOOLEAN wanted = (BOOLEAN)LvpEntryFullTable(NT_SUCCESS(armStatus), arm, record, recordArm);
+
+    g_EntryFullTable = wanted && LVP_FULL_TABLE_BUILT;
+    GuardLog("liverpool: entry: full table arm 0x%08X (0x%08X), crash record %s level 0x%lX arm 0x%08X: %s", arm,
+             (ULONG)armStatus, record ? "present" : "absent", recordLevel, recordArm,
+             g_EntryFullTable ? "FULL WDDM TABLE" :
+             wanted ? "full table armed, but not built into this image: display-only table" :
+             NT_SUCCESS(armStatus) ? "the armed attempt died: display-only table" : "display-only table");
+    return g_EntryFullTable;
+}
+
+// A start on either table: keep Ps4GpuFullTableArm in step with the request. Returns the level the bring-up levels
+// run at on the display-only table (level 8 runs none of them there).
+static ULONG FullTableFollow(ULONG Requested, ULONG Arm)
+{
+    HANDLE key;
+    ULONG armed = 0;
+    NTSTATUS status;
+
+    if (!NT_SUCCESS(DriverStateOpenData(&key))) return Requested >= LVP_STAGE_FULL_TABLE ? 0 : Requested;
+    status = ReadValue(key, LVP_VALUE_FULL_ARM, &armed);
+    if (Requested == LVP_STAGE_FULL_TABLE && (!NT_SUCCESS(status) || armed != Arm)) {
+        status = WriteValue(key, LVP_VALUE_FULL_ARM, Arm);
+        if (NT_SUCCESS(status)) status = ZwFlushKey(key);
+        GuardLog("liverpool: stage: level 8 requested: full table armed for the next driver load (arm 0x%08X, 0x%08X)", Arm,
+                 (ULONG)status);
+    } else if (Requested != LVP_STAGE_FULL_TABLE && NT_SUCCESS(status)) {
+        DeleteValue(key, LVP_VALUE_FULL_ARM);
+        (void)ZwFlushKey(key);
+        GuardLog("liverpool: stage: level %lu requested: the next driver load takes the display-only table again", Requested);
+    }
+    ZwClose(key);
+    return Requested >= LVP_STAGE_FULL_TABLE ? 0 : Requested;
+}
+
 // ---- the level sequence ------------------------------------------------------------------------------------------
 
 static void Teardown(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
@@ -258,6 +316,7 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
 
     if (hw != NULL) hw->Level = 0;
     ReadRequest(Device, &requested, &arm);
+    if (!g_EntryFullTable) requested = FullTableFollow(requested, arm);
     status = DriverStateOpenData(&key);
     if (NT_SUCCESS(status)) {
         present = NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING, &recordLevel)) &&

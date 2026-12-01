@@ -7,6 +7,7 @@ void DriverStateClose(void);
 BOOLEAN DriverStateReady(void);
 // Returned handles belong to the caller. No handle for P is ever writable.
 NTSTATUS DriverStateOpenData(PHANDLE key);
+NTSTATUS DriverStateRawNumber(PCWSTR name,ULONG *value);
 NTSTATUS DriverStateOpenVolatile(PCWSTR child, BOOLEAN create, PHANDLE key);
 NTSTATUS DriverStateQuery(PCWSTR child, PCWSTR name, ULONG mode, AMDGPU_STATE_VALUE *value,
     PVOID data, ULONG capacity);

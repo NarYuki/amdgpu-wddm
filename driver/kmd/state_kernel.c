@@ -607,6 +607,17 @@ NTSTATUS DriverStateConsumeBoardSeed(BOOLEAN *first)
 done:
     if(metadata)ZwClose(metadata);Release();return status;
 }
+// liverpool_hw.c: a REG_DWORD of the active generation's Data key that is not a catalog value, read only. Works from
+// DriverEntry on (after DriverStateInit), which is where the choice of the DDI table needs it.
+NTSTATUS DriverStateRawNumber(PCWSTR name,ULONG *value)
+{
+    NTSTATUS status;
+    if(!name || !value)return STATUS_INVALID_PARAMETER;
+    *value=0;
+    if(!Acquire())return STATUS_INVALID_DEVICE_STATE;
+    status=Data?Number(Data,name,value):STATUS_INVALID_DEVICE_STATE;
+    Release();return status;
+}
 NTSTATUS DriverStateOpenData(PHANDLE key)
 {
     NTSTATUS status; *key=NULL;
