@@ -91,6 +91,69 @@ static __inline LVP_U32 LvpEmitFence(LVP_U32* Out, unsigned long long Address, L
     return n + LvpEmitEop(Out + n, Address, Sequence, Interrupt);
 }
 
+// gfx_v7_0_ring_emit_wreg on the GFX ring: the PFP writes Value to a register. Five dwords.
+static __inline LVP_U32 LvpEmitWreg(LVP_U32* Out, LVP_U32 Reg, LVP_U32 Value)
+{
+    Out[0] = LvpPacket3(LVP_PACKET3_WRITE_DATA, 3);
+    Out[1] = (1u << 30) | (0u << 8);            // WRITE_DATA_ENGINE_SEL(pfp) | WRITE_DATA_DST_SEL(register)
+    Out[2] = Reg;
+    Out[3] = 0;
+    Out[4] = Value;
+    return 5;
+}
+
+// gfx_v7_0_ring_emit_vm_flush with gmc_v7_0_emit_flush_gpu_tlb: the page directory of a VMID into its base register,
+// the TLB invalidate for that VMID, a wait for the invalidate, PFP synchronized to ME. Nineteen dwords.
+static __inline LVP_U32 LvpEmitVmFlush(LVP_U32* Out, LVP_U32 Vmid, unsigned long long DirectoryMc)
+{
+    LVP_U32 n = LvpEmitWreg(Out, Vmid < 8 ? LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + Vmid
+                                           : LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + Vmid - 8,
+                            (LVP_U32)(DirectoryMc >> 12));
+    n += LvpEmitWreg(Out + n, LVP_mmVM_INVALIDATE_REQUEST, 1u << Vmid);
+    Out[n++] = LvpPacket3(LVP_PACKET3_WAIT_REG_MEM, 5);
+    Out[n++] = 0;                               // operation wait, function always, engine me
+    Out[n++] = LVP_mmVM_INVALIDATE_REQUEST;
+    Out[n++] = 0;
+    Out[n++] = 0;                               // reference
+    Out[n++] = 0;                               // mask
+    Out[n++] = 0x20;                            // poll interval
+    Out[n++] = LvpPacket3(LVP_PACKET3_PFP_SYNC_ME, 0);
+    Out[n++] = 0;
+    return n;
+}
+
+// gfx_v7_0_ring_emit_ib_gfx: run Dwords dwords at Address in the address space of Vmid. Four dwords.
+static __inline LVP_U32 LvpEmitIb(LVP_U32* Out, unsigned long long Address, LVP_U32 Dwords, LVP_U32 Vmid)
+{
+    Out[0] = LvpPacket3(LVP_PACKET3_INDIRECT_BUFFER, 2);
+    Out[1] = (LVP_U32)Address & 0xFFFFFFFCu;
+    Out[2] = (LVP_U32)(Address >> 32) & 0xFFFFu;
+    Out[3] = Dwords | (Vmid << 24);
+    return 4;
+}
+
+// WRITE_DATA to memory (destination 5, asynchronous, with write confirm): the ME writes one dword. Five dwords.
+static __inline LVP_U32 LvpEmitWriteMemory(LVP_U32* Out, unsigned long long Address, LVP_U32 Value)
+{
+    Out[0] = LvpPacket3(LVP_PACKET3_WRITE_DATA, 3);
+    Out[1] = (5u << 8) | (1u << 20);            // WRITE_DATA_DST_SEL(memory) | WR_CONFIRM
+    Out[2] = (LVP_U32)Address & 0xFFFFFFFCu;
+    Out[3] = (LVP_U32)(Address >> 32);
+    Out[4] = Value;
+    return 5;
+}
+
+// The two levels of a GMC v7 address space with block size 9: a directory entry names a 4 KiB page table by its MC
+// address and maps 2 MiB; a table entry is a GART-style entry (LvpPte). amdgpu_vm's PDE for this chip is the table
+// address with VALID.
+#define LVP_VM_BLOCK_BITS 9u
+static __inline unsigned long long LvpPde(unsigned long long TableMc)
+{
+    return (TableMc & LVP_PTE_ADDR_MASK) | LVP_PTE_VALID;
+}
+static __inline LVP_U32 LvpVmDirectoryIndex(unsigned long long Va) { return (LVP_U32)(Va >> (12 + LVP_VM_BLOCK_BITS)); }
+static __inline LVP_U32 LvpVmTableIndex(unsigned long long Va) { return (LVP_U32)(Va >> 12) & ((1u << LVP_VM_BLOCK_BITS) - 1); }
+
 // ---- SDMA (cikd.h) ---------------------------------------------------------------------------------------------
 static __inline LVP_U32 LvpSdmaPacket(LVP_U32 Opcode, LVP_U32 SubOpcode, LVP_U32 Extra)
 {
@@ -109,6 +172,78 @@ static __inline LVP_U32 LvpEmitSdmaFill(LVP_U32* Out, unsigned long long Address
     Out[3] = Value;
     Out[4] = Bytes;
     return 5;
+}
+
+// cik_sdma_ring_emit_ib: the nops that make the four dword IB packet end on an 8 dword boundary, then the packet.
+// At most eleven dwords. The IB itself must be a multiple of 8 dwords at a 32 byte aligned address.
+static __inline LVP_U32 LvpEmitSdmaIb(LVP_U32* Out, LVP_U32 Wptr, unsigned long long Address, LVP_U32 Dwords, LVP_U32 Vmid)
+{
+    LVP_U32 n = 0, pad = (4u - Wptr) & 7u;
+    while (pad--) Out[n++] = LVP_SDMA_NOP;
+    Out[n++] = LvpSdmaPacket(LVP_SDMA_OPCODE_INDIRECT_BUFFER, 0, Vmid & 0xFu);
+    Out[n++] = (LVP_U32)Address & 0xFFFFFFE0u;
+    Out[n++] = (LVP_U32)(Address >> 32);
+    Out[n++] = Dwords;
+    return n;
+}
+
+// cik_sdma_emit_copy_buffer: COPY, linear, at most LVP_SDMA_COPY_MAX_BYTES. Seven dwords.
+static __inline LVP_U32 LvpEmitSdmaCopy(LVP_U32* Out, unsigned long long Source, unsigned long long Destination,
+                                        LVP_U32 Bytes)
+{
+    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_COPY, 0, 0);
+    Out[1] = Bytes;
+    Out[2] = 0;                                 // no endian swap
+    Out[3] = (LVP_U32)Source;
+    Out[4] = (LVP_U32)(Source >> 32);
+    Out[5] = (LVP_U32)Destination;
+    Out[6] = (LVP_U32)(Destination >> 32);
+    return 7;
+}
+
+// cik_sdma_emit_fill_buffer: CONSTANT_FILL with extra size 0, as Linux's buffer fill. Five dwords.
+static __inline LVP_U32 LvpEmitSdmaFillBuffer(LVP_U32* Out, unsigned long long Destination, LVP_U32 Value, LVP_U32 Bytes)
+{
+    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_CONSTANT_FILL, 0, 0);
+    Out[1] = (LVP_U32)Destination;
+    Out[2] = (LVP_U32)(Destination >> 32);
+    Out[3] = Value;
+    Out[4] = Bytes;
+    return 5;
+}
+
+// cik_sdma_vm_write_pte: WRITE, linear, of Count 64 bit values Value, Value + Increment, ... This is the packet that
+// does not work directly in the ring on Liverpool; Linux uses it inside IBs. 4 + 2 * Count dwords.
+static __inline LVP_U32 LvpEmitSdmaWriteEntries(LVP_U32* Out, unsigned long long Destination, unsigned long long Value,
+                                                LVP_U32 Count, LVP_U32 Increment)
+{
+    LVP_U32 n = 0;
+    Out[n++] = LvpSdmaPacket(LVP_SDMA_OPCODE_WRITE, 0, 0);
+    Out[n++] = (LVP_U32)Destination;
+    Out[n++] = (LVP_U32)(Destination >> 32);
+    Out[n++] = Count * 2;
+    for (; Count != 0; Count--, Value += Increment) {
+        Out[n++] = (LVP_U32)Value;
+        Out[n++] = (LVP_U32)(Value >> 32);
+    }
+    return n;
+}
+
+// cik_sdma_vm_set_pte_pde: GENERATE_PTE_PDE, Count entries (Address + i * Increment) | Flags. Ten dwords.
+static __inline LVP_U32 LvpEmitSdmaGenerateEntries(LVP_U32* Out, unsigned long long Destination, unsigned long long Address,
+                                                   LVP_U32 Count, LVP_U32 Increment, unsigned long long Flags)
+{
+    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_GENERATE_PTE_PDE, 0, 0);
+    Out[1] = (LVP_U32)Destination;
+    Out[2] = (LVP_U32)(Destination >> 32);
+    Out[3] = (LVP_U32)Flags;
+    Out[4] = (LVP_U32)(Flags >> 32);
+    Out[5] = (LVP_U32)Address;
+    Out[6] = (LVP_U32)(Address >> 32);
+    Out[7] = Increment;
+    Out[8] = 0;
+    Out[9] = Count;
+    return 10;
 }
 
 // cik_sdma_ring_emit_fence, 32 bit, and the trap that follows it. Five dwords.
@@ -257,7 +392,7 @@ static __inline int LvpFwParse(const unsigned char* Data, LVP_U32 Bytes, LVP_U32
 // What a start does with the level the registry asks for, given the durable record of an earlier attempt
 // (liverpool_hw.c says where both live). The record holds the level that was being tried and the arm value it was
 // tried under; set-stage.cmd writes a new arm value, which is how the owner asks for another attempt.
-#define LVP_STAGE_MAX 5u
+#define LVP_STAGE_MAX 7u
 #define LVP_RECORD_HANDLED 0x100u       // in the record's level: a later start has already answered this attempt
 
 typedef struct _LVP_STAGE_DECISION {

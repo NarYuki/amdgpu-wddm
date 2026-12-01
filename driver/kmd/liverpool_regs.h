@@ -20,15 +20,22 @@
 #define LVP_mmVM_CONTEXT0_CNTL                          0x0504
 #define LVP_mmVM_CONTEXT1_CNTL                          0x0505
 #define LVP_mmVM_CONTEXT0_CNTL2                         0x050C
+#define LVP_mmVM_CONTEXT1_CNTL2                         0x050D
 #define LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR          0x050E
 #define LVP_mmVM_INVALIDATE_REQUEST                     0x051E
 #define LVP_mmVM_INVALIDATE_RESPONSE                    0x051F
 #define LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS       0x0536
+#define LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS       0x0537
+#define LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT     0x0539
 #define LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR         0x053E
+#define LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR         0x053F
 #define LVP_mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR 0x0546
+#define LVP_mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR 0x0547
 #define LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR          0x054F
 #define LVP_mmVM_CONTEXT0_PAGE_TABLE_START_ADDR         0x0557
+#define LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR         0x0558
 #define LVP_mmVM_CONTEXT0_PAGE_TABLE_END_ADDR           0x055F
+#define LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR           0x0560
 #define LVP_mmVM_UNNAMED_575                            0x0575      // gmc_v7_0_gart_enable writes 0 to 0x575..0x577
 #define LVP_mmMC_VM_FB_LOCATION                         0x0809
 #define LVP_mmMC_VM_AGP_TOP                             0x080A
@@ -64,6 +71,10 @@
 #define LVP_VM_CONTEXT_ENABLE                           0x00000001u
 #define LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_MASK            0x00000006u
 #define LVP_VM_CONTEXT_RANGE_FAULT_ENABLE_DEFAULT       0x00000010u
+#define LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_SHIFT           1
+#define LVP_VM_CONTEXT_PAGE_TABLE_BLOCK_SIZE_MASK       0x0F000000u
+// gmc_v7_0_set_fault_enable_default(true): range, dummy page, PDE0, valid, read and write faults go to the default page
+#define LVP_VM_CONTEXT1_FAULT_ENABLE_DEFAULTS           0x00092490u
 
 // ---- SRBM, IH, SDMA (oss_2_0) and BIF (bif_4_1) ---------------------------------------------------------------
 #define LVP_mmSRBM_GFX_CNTL                             0x0391
@@ -216,6 +227,10 @@
 #define LVP_PACKET3_SET_BASE                            0x11
 #define LVP_PACKET3_CLEAR_STATE                         0x12
 #define LVP_PACKET3_CONTEXT_CONTROL                     0x28
+#define LVP_PACKET3_WRITE_DATA                          0x37
+#define LVP_PACKET3_WAIT_REG_MEM                        0x3C
+#define LVP_PACKET3_INDIRECT_BUFFER                     0x3F
+#define LVP_PACKET3_PFP_SYNC_ME                         0x42
 #define LVP_PACKET3_EVENT_WRITE_EOP                     0x47
 #define LVP_PACKET3_PREAMBLE_CNTL                       0x4A
 #define LVP_PACKET3_SET_CONTEXT_REG                     0x69
@@ -231,6 +246,11 @@
 
 // ---- SDMA packets (cikd.h) -------------------------------------------------------------------------------------
 #define LVP_SDMA_OPCODE_NOP                             0
+#define LVP_SDMA_OPCODE_COPY                            1
+#define LVP_SDMA_OPCODE_WRITE                           2
+#define LVP_SDMA_OPCODE_INDIRECT_BUFFER                 4
 #define LVP_SDMA_OPCODE_FENCE                           5
 #define LVP_SDMA_OPCODE_TRAP                            6
 #define LVP_SDMA_OPCODE_CONSTANT_FILL                   11
+#define LVP_SDMA_OPCODE_GENERATE_PTE_PDE                12
+#define LVP_SDMA_COPY_MAX_BYTES                         0x1FFFFFu       // cik_sdma_buffer_funcs: copy and fill

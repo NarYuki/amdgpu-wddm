@@ -81,7 +81,7 @@ typedef struct _LVP_HW {
 
     // Memory controller.
     ULONGLONG VramMc, VramCpu, VramBytes;
-    volatile ULONGLONG* GartTable;  // its mapping: VRAM, write combined
+    volatile ULONGLONG* GartTable;  // its mapping: VRAM, write combined; the whole range this stage owns, table first
     ULONG GartTableProtect;
     ULONGLONG GartTableMc;
     ULONG GartNextPage;             // bump allocation of GART pages; stage 1 never returns one
@@ -124,6 +124,10 @@ typedef struct _LVP_HW {
     ULONG DeferredSequence;
     LONG DeferredEopBefore;
     ULONGLONG DeferredSince;
+
+    // Level 6: the address spaces of VMID 1 to 15 (liverpool_vm.c).
+    BOOLEAN VmSaved;
+    ULONG SavedContext1Cntl, SavedContext1Cntl2, SavedContext1Start, SavedContext1End, SavedContext1Base, SavedContext1Fault;
 
     // SDMA.
     LVP_RING Sdma[2];
@@ -172,6 +176,15 @@ void LvpUcodeWrite(_In_ LVP_HW* Hw, _In_ const LVP_FW* Fw, ULONG AddrReg, ULONG 
 NTSTATUS LvpGfxStart(_Inout_ LVP_HW* Hw);                   // level 4
 void LvpGfxStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
 void LvpGfxDeferredTest(_Inout_ LVP_HW* Hw);                // from the present path, PASSIVE_LEVEL
+
+// ---- liverpool_vm.c --------------------------------------------------------------------------------------------
+NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw);                    // level 6: contexts 1-15 on, an IB in VMID 1
+void LvpVmStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet);
+// A page of the VRAM this stage owns, by its byte offset in that range: CPU pointer and MC address.
+volatile ULONGLONG* LvpOwnedVram(_In_ LVP_HW* Hw, ULONG Offset, _Out_ ULONGLONG* Mc);
+
+// ---- liverpool_paging.c ----------------------------------------------------------------------------------------
+NTSTATUS LvpPagingTest(_Inout_ LVP_HW* Hw);                 // level 7: copy, fill and entry writes on SDMA through IBs
 
 // ---- liverpool_sdma.c ------------------------------------------------------------------------------------------
 NTSTATUS LvpSdmaStart(_Inout_ LVP_HW* Hw);                  // level 5

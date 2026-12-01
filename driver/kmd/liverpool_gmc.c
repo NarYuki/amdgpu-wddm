@@ -267,10 +267,10 @@ NTSTATUS LvpGartEnable(_Inout_ LVP_HW* Hw)
     Hw->GartTableMc = Hw->VramMc + Hw->VramBytes - LVP_VRAM_OWNED_BYTES;
     physical.QuadPart = (LONGLONG)tableCpu;
     Hw->GartTableProtect = PAGE_WRITECOMBINE;
-    Hw->GartTable = (volatile ULONGLONG*)MmMapIoSpaceEx(physical, LVP_GART_TABLE_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    Hw->GartTable = (volatile ULONGLONG*)MmMapIoSpaceEx(physical, (SIZE_T)LVP_VRAM_OWNED_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (Hw->GartTable == NULL) {
         Hw->GartTableProtect = PAGE_NOCACHE;
-        Hw->GartTable = (volatile ULONGLONG*)MmMapIoSpaceEx(physical, LVP_GART_TABLE_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+        Hw->GartTable = (volatile ULONGLONG*)MmMapIoSpaceEx(physical, (SIZE_T)LVP_VRAM_OWNED_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
     }
     if (Hw->GartTable == NULL) {
         GuardLog("liverpool: gart: FAIL the page table at CPU 0x%llX is not mapped", tableCpu);
@@ -376,7 +376,7 @@ void LvpGartDisable(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
     Hw->GartSaved = Hw->GartEnabled = FALSE;
     LvpMcRestore(Hw);
     if (Hw->GartTable != NULL) {
-        MmUnmapIoSpace((PVOID)(ULONG_PTR)Hw->GartTable, LVP_GART_TABLE_BYTES);
+        MmUnmapIoSpace((PVOID)(ULONG_PTR)Hw->GartTable, (SIZE_T)LVP_VRAM_OWNED_BYTES);
         Hw->GartTable = NULL;
     }
     LvpMemFree(&Hw->Dummy);

@@ -226,6 +226,7 @@ static void Teardown(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
     // Linux's hw_fini order, the reverse of the bring-up: SDMA, GFX, IH, GMC.
     LvpSdmaStop(Hw, Quiet);
     LvpGfxStop(Hw, Quiet);
+    LvpVmStop(Hw, Quiet);       // after the CP is halted: nothing runs in VMID 1 any more
     LvpIhStop(Hw, Quiet);
     LvpGartDisable(Hw, Quiet);
     if (Quiet) return;      // bugcheck or hibernate: registers only, the memory stays where the engines last saw it
@@ -311,6 +312,8 @@ void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG
         { 3, "interrupt ring", LvpIhStart },
         { 4, "RLC, CP and GFX ring", LvpGfxStart },
         { 5, "SDMA", LvpSdmaStart },
+        { 6, "VMID 1 address space and IB", LvpVmStart },
+        { 7, "SDMA paging primitives", LvpPagingTest },
     };
     LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
     NTSTATUS status = STATUS_SUCCESS;
