@@ -161,8 +161,9 @@ static __inline LVP_U32 LvpSdmaPacket(LVP_U32 Opcode, LVP_U32 SubOpcode, LVP_U32
 }
 #define LVP_SDMA_NOP LvpSdmaPacket(LVP_SDMA_OPCODE_NOP, 0, 0)
 
-// cik_sdma_ring_test_ring on Liverpool: CONSTANT_FILL of four bytes, because WRITE does not work in the ring on
-// this chip. Extra size 2 selects a 32 bit fill value. Five dwords.
+// cik_sdma_ring_test_ring on Liverpool: CONSTANT_FILL, because WRITE does not work in the ring on this chip. Extra
+// size 2 selects a 32 bit fill value (0, which cik_sdma_emit_fill_buffer passes, is a byte fill); Bytes is the length
+// of the range, at most LVP_SDMA_COPY_MAX_BYTES. Five dwords.
 static __inline LVP_U32 LvpEmitSdmaFill(LVP_U32* Out, unsigned long long Address, LVP_U32 Value,
                                              LVP_U32 Bytes)
 {
@@ -199,17 +200,6 @@ static __inline LVP_U32 LvpEmitSdmaCopy(LVP_U32* Out, unsigned long long Source,
     Out[5] = (LVP_U32)Destination;
     Out[6] = (LVP_U32)(Destination >> 32);
     return 7;
-}
-
-// cik_sdma_emit_fill_buffer: CONSTANT_FILL with extra size 0, as Linux's buffer fill. Five dwords.
-static __inline LVP_U32 LvpEmitSdmaFillBuffer(LVP_U32* Out, unsigned long long Destination, LVP_U32 Value, LVP_U32 Bytes)
-{
-    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_CONSTANT_FILL, 0, 0);
-    Out[1] = (LVP_U32)Destination;
-    Out[2] = (LVP_U32)(Destination >> 32);
-    Out[3] = Value;
-    Out[4] = Bytes;
-    return 5;
 }
 
 // cik_sdma_vm_write_pte: WRITE, linear, of Count 64 bit values Value, Value + Increment, ... This is the packet that

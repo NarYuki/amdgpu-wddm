@@ -28,7 +28,9 @@ static NTSTATUS PagingRun(_Inout_ LVP_HW* Hw, ULONG Engine, _In_ LVP_MEM* Source
 
     for (i = 0; i < LVP_PAGING_BYTES / 4; i++) { source[i] = 0xA5000000u ^ (i * 2654435761u); target[i] = 0x11111111u; }
     n = LvpEmitSdmaCopy(body, Source->Gpu, Target->Gpu, copyBytes);
-    n += LvpEmitSdmaFillBuffer(body + n, Target->Gpu + fillAt, 0x5EED5EEDu, fillBytes);
+    // Extra size 2: a fill with a 32 bit value, which is what a WDDM fill pattern is. (Linux's buffer fill passes 0,
+    // a byte fill; measured here, it writes the value's low byte to every byte.)
+    n += LvpEmitSdmaFill(body + n, Target->Gpu + fillAt, 0x5EED5EEDu, fillBytes);
     n += LvpEmitSdmaWriteEntries(body + n, Target->Gpu + writeAt, writeValue, LVP_PAGING_ENTRIES, LVP_GPU_PAGE_SIZE);
     n += LvpEmitSdmaGenerateEntries(body + n, Target->Gpu + generateAt, generateBase, LVP_PAGING_ENTRIES, LVP_GPU_PAGE_SIZE,
                                     LVP_PTE_VALID | LVP_PTE_READABLE | LVP_PTE_WRITEABLE);
