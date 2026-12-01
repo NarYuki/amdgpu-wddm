@@ -12,6 +12,13 @@
 // fifteen together, which cannot be avoided, but nothing submits in them). Faults go to the default page, never to
 // an interrupt this driver would have to service. Everything written is restored by LvpVmStop.
 //
+// Measured on the console, and the reason for the one golden register this driver writes: the firmware leaves
+// VM_CONTEXTS_DISABLE at 0x3FFE, contexts 1 to 13 off. With that, every access in VMID 1 is a range protection
+// fault (status 0x02076001 for the CP's IB fetch) whatever the tables hold, and the CP stops on the IB. Linux
+// clears the register in its golden table for this chip (cik.c, liverpool_golden_registers). Also measured, with
+// the register cleared: a flat table (depth 0) works, and a directory entry may name its table by MC address (what
+// Linux writes and what is used here) or by the table's CPU physical address; both pass.
+//
 // The test: an IB of eight live dwords in a system page, mapped at 1 MiB in VMID 1 only, writes the scratch register
 // and one dword of a second page mapped next to it. If the CP ran the IB, the register holds the value; if the ME's
 // own memory write went through VMID 1 too, the page holds it; the fence behind the IB tells when to look.
@@ -32,7 +39,7 @@ volatile ULONGLONG* LvpOwnedVram(_In_ LVP_HW* Hw, ULONG Offset, _Out_ ULONGLONG*
     return (volatile ULONGLONG*)((PUCHAR)Hw->GartTable + Offset);
 }
 
-static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
+NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
 {
     volatile ULONGLONG *directory, *table;
     ULONGLONG directoryMc, tableMc;
@@ -52,8 +59,7 @@ static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
     directory = LvpOwnedVram(Hw, LVP_VM_TEST_DIRECTORY, &directoryMc);
     table = LvpOwnedVram(Hw, LVP_VM_TEST_TABLE, &tableMc);
     for (i = 0; i < 512; i++) { directory[i] = 0; table[i] = 0; }
-    directory[LvpVmDirectoryIndex(LVP_VM_TEST_IB_VA)] =
-        Variant == 2 ? LvpPde(tableMc - Hw->VramMc + Hw->VramCpu) : LvpPde(tableMc);
+    directory[LvpVmDirectoryIndex(LVP_VM_TEST_IB_VA)] = LvpPde(tableMc);
     table[LvpVmTableIndex(LVP_VM_TEST_IB_VA)] = LvpPte((ULONGLONG)ib.Pa.QuadPart, LVP_PTE_FLAGS_SYSTEM);
     table[LvpVmTableIndex(LVP_VM_TEST_DATA_VA)] = LvpPte((ULONGLONG)data.Pa.QuadPart, LVP_PTE_FLAGS_SYSTEM);
     KeMemoryBarrier();
@@ -69,7 +75,6 @@ static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
     Hw->SavedContext1Base = LvpRead(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID);
     Hw->SavedContext1Fault = LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR);
     }
-    GuardLog("liverpool: vm: variant %lu", Variant);
     if (!Hw->VmSaved) {
     GuardLog("liverpool: vm: found context1 cntl 0x%08X cntl2 0x%08X range 0x%08X..0x%08X base 0x%08X fault default 0x%08X",
              Hw->SavedContext1Cntl, Hw->SavedContext1Cntl2, Hw->SavedContext1Start, Hw->SavedContext1End,
@@ -79,13 +84,12 @@ static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
     // cik.c liverpool_golden_registers: VM_CONTEXTS_DISABLE = 0, the one golden register an address space depends on.
     LvpWrite(Hw, LVP_mmVM_CONTEXTS_DISABLE, 0);
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR, 0);
-    LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, Variant == 0 ? 511 : LVP_VM_TEST_PAGES - 1);
-    if (Variant == 0) directoryMc = tableMc;        // flat: the table itself is the context's page table
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, LVP_VM_TEST_PAGES - 1);
     LvpWrite(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID, (ULONG)(directoryMc >> 12));
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR, (ULONG)((ULONGLONG)Hw->Dummy.Pa.QuadPart >> 12));
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, 4);
     cntl = Hw->SavedContext1Cntl | LVP_VM_CONTEXT_ENABLE | LVP_VM_CONTEXT1_FAULT_ENABLE_DEFAULTS;
-    cntl = (cntl & ~LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_MASK) | ((Variant == 0 ? 0u : 1u) << LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_SHIFT);
+    cntl = (cntl & ~LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_MASK) | (1u << LVP_VM_CONTEXT_PAGE_TABLE_DEPTH_SHIFT);
     cntl &= ~LVP_VM_CONTEXT_PAGE_TABLE_BLOCK_SIZE_MASK;     // block size 9
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL, cntl);
     LvpGartFlush(Hw, LVP_VM_TEST_VMID);
@@ -148,24 +152,6 @@ done:
     if (!NT_SUCCESS(status) && Hw->GfxRunning) LvpGfxStop(Hw, FALSE);
     LvpMemFree(&ib);
     LvpMemFree(&data);
-    return status;
-}
-
-NTSTATUS LvpVmStart(_Inout_ LVP_HW* Hw)
-{
-    // Diagnostic: flat table, two levels with a physical table pointer, two levels with an MC table pointer.
-    NTSTATUS status = STATUS_UNSUCCESSFUL, one;
-    ULONG variant;
-    for (variant = 0; variant < 3; variant++) {
-        if (!Hw->GfxRunning) {
-            LvpGfxStop(Hw, FALSE);
-            one = LvpGfxStart(Hw);
-            if (!NT_SUCCESS(one)) return one;
-        }
-        one = VmRun(Hw, variant);
-        GuardLog("liverpool: vm: variant %lu result 0x%08X", variant, (ULONG)one);
-        if (NT_SUCCESS(one)) status = one;
-    }
     return status;
 }
 
