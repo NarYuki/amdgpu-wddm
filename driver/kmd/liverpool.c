@@ -27,6 +27,20 @@
 
 // ---- the console log -----------------------------------------------------------------------------------------
 
+#if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL && defined(__clang__)
+// 0 not tried yet, 1 the hypervisor answered, -1 the instruction faulted. VMMCALL outside an SVM guest is an
+// invalid opcode, and a driver that took the machine down in DriverEntry would do so at every boot, ahead of the
+// boot-loop guard, which counts device starts. So the first call is tried under a handler and decides the rest.
+static volatile LONG g_SerialState;
+
+// Its own function, so that the faulting instruction sits behind a call the handler's scope covers.
+static DECLSPEC_NOINLINE void SerialCall(_In_ const char* Text, unsigned long long Length)
+{
+    unsigned long long call = 0x4C345350ull;    // 'PS4L': RCX the text, RDX its length
+    __asm__ __volatile__("vmmcall" : "+a"(call) : "c"(Text), "d"(Length) : "memory");
+}
+#endif
+
 void LiverpoolSerialLog(_In_z_ const char* Line)
 {
 #if defined(PS4_LIVERPOOL) && PS4_LIVERPOOL && defined(__clang__)
@@ -34,14 +48,22 @@ void LiverpoolSerialLog(_In_z_ const char* Line)
     // the guest's page tables, and this stack is nonpaged.
     static const char prefix[] = "ps4gpu: ";
     char text[256];
-    unsigned long long length = 0, call = 0x4C345350ull;    // 'PS4L'
+    unsigned long long length = 0;
     const char* from;
+    LONG state = g_SerialState;
 
+    if (state < 0) return;
     for (from = prefix; *from != 0; from++) text[length++] = *from;
     for (from = Line; *from != 0 && length < sizeof(text) - 2; from++) text[length++] = *from;
     text[length++] = '\n';
     text[length] = 0;
-    __asm__ __volatile__("vmmcall" : "+a"(call) : "c"(text), "d"(length) : "memory");
+    if (state > 0) { SerialCall(text, length); return; }
+    __try {
+        SerialCall(text, length);
+        InterlockedExchange(&g_SerialState, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedExchange(&g_SerialState, -1);
+    }
 #else
     UNREFERENCED_PARAMETER(Line);
 #endif
