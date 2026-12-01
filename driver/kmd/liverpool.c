@@ -329,6 +329,10 @@ static NTSTATUS LiverpoolStartFull(_Inout_ BC250_DEVICE* Device, BOOLEAN Message
     Device->VramMcBase = hw->VramMc;
     Device->VramLength = hw->VramBytes;
     Device->VramEnabled = TRUE;
+    // VidMm writes page tables by CPU into its table segment in VRAM (vidmm.c, CPU_VIRTUAL updates of the paging
+    // process); without this its writer is closed and the first UPDATE_PAGE_TABLE fails, which dxgkrnl answers with
+    // bugcheck 0x10E (seen on the console). VRAM is the carve-out, plain memory, no register.
+    Device->VramWriteEnabled = TRUE;
     WddmLevelStart(Device);
     GuardLog("liverpool: full table: VRAM CPU 0x%llX MC 0x%llX %llu MiB; display writes impossible: Mmio %p dcn %u flip %u",
              (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramMcBase, Device->VramLength >> 20, (PVOID)Device->Mmio,
@@ -402,6 +406,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     Device->DcnWriteEnabled = FALSE;
     Device->VidPnFlipEnabled = FALSE;
     Device->VramEnabled = FALSE;
+    Device->VramWriteEnabled = FALSE;
     Device->FullWddm = FALSE;
     g_FirstPresent = 0;
     g_Presents = 0;
