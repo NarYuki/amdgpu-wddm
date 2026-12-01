@@ -236,6 +236,17 @@ static void RecordClear(void)
 // armed arm value stays on the display-only table, at every load, until set-stage.cmd arms a new attempt.
 static BOOLEAN g_EntryFullTable;
 
+// A full-table start that failed: the next driver load takes the display-only table, whatever is armed.
+void LiverpoolFullTableDisarm(void)
+{
+    HANDLE key;
+    if (!g_EntryFullTable || !NT_SUCCESS(DriverStateOpenData(&key))) return;
+    DeleteValue(key, LVP_VALUE_FULL_ARM);
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+    GuardLog("liverpool: full table: disarmed, the next driver load is display-only");
+}
+
 BOOLEAN LiverpoolFullTable(void)
 {
     return g_EntryFullTable;
@@ -325,7 +336,16 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
 
     if (hw != NULL) hw->Level = 0;
     ReadRequest(Device, &requested, &arm);
-    if (!g_EntryFullTable) requested = FullTableFollow(requested, arm);
+    // A full-table load must bring the engines up whatever is requested now (the table cannot fall back to stage 0),
+    // and the request is followed for the next load: a level below 8 disarms the table there.
+    if (g_EntryFullTable) {
+        if (requested != LVP_STAGE_FULL_TABLE) {
+            (void)FullTableFollow(requested, arm);
+            GuardLog("liverpool: stage: full table loaded but level %lu requested: engines up for this load, the next "
+                     "load is display-only", requested);
+        }
+        requested = LVP_STAGE_FULL_TABLE;
+    } else requested = FullTableFollow(requested, arm);
     status = DriverStateOpenData(&key);
     if (NT_SUCCESS(status)) {
         present = NT_SUCCESS(ReadValue(key, LVP_VALUE_TRYING, &recordLevel)) &&

@@ -196,6 +196,9 @@ static NTSTATUS ProbeFindBar(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* 
 // questions a black screen raises first: is the CRTC the firmware lit still running, is it scanning out the
 // surface dxgkrnl handed over, and can the GPU interrupt this driver. Only the last one can refuse the start.
 // A probe that cannot find or map BAR5 says so and refuses nothing: the display path needs no register.
+// The CRTC totals the probe read (read only), for the full table's inherited timing (LiverpoolStartFull).
+static ULONG g_CrtcHTotal, g_CrtcVTotal;
+
 static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS* Bar, _Out_ ULONG* BarBytes,
                                _Out_ BOOLEAN* Message, _Out_ DXGK_DISPLAY_INFORMATION* Scanout)
 {
@@ -245,6 +248,8 @@ static NTSTATUS LiverpoolProbe(_In_ BC250_DEVICE* Device, _Out_ PHYSICAL_ADDRESS
     ihWptr = ProbeRead(mmio, LVP_IH_RB_WPTR);
     MmUnmapIoSpace((PVOID)(ULONG_PTR)mmio, LVP_PROBE_BYTES);
 
+    g_CrtcHTotal = (hTotal & 0x1FFFu) + 1;
+    g_CrtcVTotal = (vTotal & 0x1FFFu) + 1;
     GuardLog("liverpool: BAR5 0x%llX crtc total %lux%lu hblank 0x%08X vblank 0x%08X control 0x%08X blank 0x%08X",
              (ULONGLONG)bar.QuadPart, (hTotal & 0x1FFFu) + 1, (vTotal & 0x1FFFu) + 1, hBlank, vBlank, crtc, blank);
     GuardLog("liverpool: grph enable 0x%X control 0x%08X pitch %lu end %lux%lu viewport 0x%08X", enable, control,
@@ -339,6 +344,30 @@ static NTSTATUS LiverpoolStartFull(_Inout_ BC250_DEVICE* Device, BOOLEAN Message
              (UINT)Device->DcnWriteEnabled, (UINT)Device->VidPnFlipEnabled);
     if (Device->Mmio != NULL || Device->DcnWriteEnabled || Device->VidPnFlipEnabled || Device->MmioWriteEnabled)
         return STATUS_INVALID_DEVICE_STATE;     // the guarantee above, checked rather than assumed
+    // The full table must name the real timing of the mode it keeps (dxgkrnl refuses unspecified frequencies there:
+    // EnumVidPnCofuncModality failed with STATUS_GRAPHICS_INVALID_FREQUENCY on the console). The firmware (Ps4Pkg's
+    // GOP) sets CEA-861 VIC 16, 1920x1080 in 2200x1125 at 148.5 MHz; the CRTC totals read above confirm it.
+    if (Device->Post.Width == 1920 && Device->Post.Height == 1080 && g_CrtcHTotal == 2200 && g_CrtcVTotal == 1125) {
+        D3DKMDT_VIDEO_SIGNAL_INFO* signal = &Device->InheritedSignal;
+        RtlZeroMemory(signal, sizeof(*signal));
+        signal->VideoStandard = D3DKMDT_VSS_OTHER;
+        signal->ActiveSize.cx = 1920;
+        signal->ActiveSize.cy = 1080;
+        signal->TotalSize.cx = 2200;
+        signal->TotalSize.cy = 1125;
+        signal->PixelRate = 148500000;
+        signal->HSyncFreq.Numerator = 148500000;
+        signal->HSyncFreq.Denominator = 2200;
+        signal->VSyncFreq.Numerator = 148500000;
+        signal->VSyncFreq.Denominator = 2200 * 1125;
+        signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+        Device->InheritedSignalValid = TRUE;
+        GuardLog("liverpool: full table: inherited timing 1920x1080 in 2200x1125 at 148.5 MHz (CEA-861 VIC 16)");
+    } else {
+        GuardLog("liverpool: full table: FAIL, scan-out %lux%lu in %lux%lu is not the timing this driver knows",
+                 Device->Post.Width, Device->Post.Height, g_CrtcHTotal, g_CrtcVTotal);
+        return STATUS_GRAPHICS_INVALID_FREQUENCY;
+    }
     GuardStartStep(L"WddmStart");
     status = WddmStart(Device);
     GuardLog("liverpool: full table: WddmStart 0x%08X, full %u", (ULONG)status, (UINT)Device->FullWddm);
@@ -507,6 +536,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
 
 failed:
     GuardLog("liverpool: start failing 0x%08X", (ULONG)status);
+    LiverpoolFullTableDisarm();         // a failed full-table start never repeats itself on the next load
     GuardStartFailureMark();
     (void)LiverpoolStopDevice(Device);
     StartHealthClose(Device);

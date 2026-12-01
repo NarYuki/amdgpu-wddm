@@ -77,3 +77,4 @@ NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device);
 BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) const ULONG* Stream, ULONG Dwords,
                             ULONGLONG FenceMc, ULONG Seq);
 void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device);     // liverpool_wddm.c, from the interrupt DPC
+void LiverpoolFullTableDisarm(void);    // liverpool_hw.c: after a failed full-table start
