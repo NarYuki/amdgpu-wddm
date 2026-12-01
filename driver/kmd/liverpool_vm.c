@@ -60,6 +60,8 @@ static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
 
     // gmc_v7_0_gart_enable, "enable context1-15", for VMID 1.
     if (!Hw->VmSaved) {
+    Hw->SavedContextsDisable = LvpRead(Hw, LVP_mmVM_CONTEXTS_DISABLE);
+    GuardLog("liverpool: vm: found VM_CONTEXTS_DISABLE 0x%08X", Hw->SavedContextsDisable);
     Hw->SavedContext1Cntl = LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL);
     Hw->SavedContext1Cntl2 = LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL2);
     Hw->SavedContext1Start = LvpRead(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR);
@@ -74,6 +76,8 @@ static NTSTATUS VmRun(_Inout_ LVP_HW* Hw, ULONG Variant)
              Hw->SavedContext1Base, Hw->SavedContext1Fault);
     Hw->VmSaved = TRUE;
     }
+    // cik.c liverpool_golden_registers: VM_CONTEXTS_DISABLE = 0, the one golden register an address space depends on.
+    LvpWrite(Hw, LVP_mmVM_CONTEXTS_DISABLE, 0);
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR, 0);
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR, Variant == 0 ? 511 : LVP_VM_TEST_PAGES - 1);
     if (Variant == 0) directoryMc = tableMc;        // flat: the table itself is the context's page table
@@ -169,6 +173,7 @@ void LvpVmStop(_Inout_ LVP_HW* Hw, BOOLEAN Quiet)
 {
     if (Quiet || !Hw->VmSaved || Hw->Mmio == NULL) return;
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL, Hw->SavedContext1Cntl);
+    LvpWrite(Hw, LVP_mmVM_CONTEXTS_DISABLE, Hw->SavedContextsDisable);
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, Hw->SavedContext1Cntl2);
     LvpWrite(Hw, LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + LVP_VM_TEST_VMID, Hw->SavedContext1Base);
     LvpWrite(Hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR, Hw->SavedContext1Start);

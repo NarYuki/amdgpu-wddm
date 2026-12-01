@@ -127,6 +127,7 @@ typedef struct _LVP_HW {
 
     // Level 6: the address spaces of VMID 1 to 15 (liverpool_vm.c).
     BOOLEAN VmSaved;
+    ULONG SavedContextsDisable;
     ULONG SavedContext1Cntl, SavedContext1Cntl2, SavedContext1Start, SavedContext1End, SavedContext1Base, SavedContext1Fault;
 
     // SDMA.
