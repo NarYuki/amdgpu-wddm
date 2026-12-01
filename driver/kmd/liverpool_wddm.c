@@ -148,6 +148,7 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
                      badAt + 1 < Dwords ? Stream[badAt + 1] : 0);
         return FALSE;
     }
+    if (hw->InjectPagingHang != 0) ringNeed += 256;   // the test polls below
     if ((ULONGLONG)ibNeed * 4 > hw->PagingIb.Bytes || ringNeed + 32 > LVP_PAGING_SCRATCH_DWORDS ||
         ringNeed + 32 >= LvpRingFree(ring->Wptr, ring->GetRptr(hw, ring), ring->Dwords)) {
         if (InterlockedIncrement(&hw->PagingRefused) <= 8)
@@ -163,13 +164,17 @@ BOOLEAN LiverpoolPagingRing(_Inout_ BC250_DEVICE* Device, _In_reads_(Dwords) con
     if (hw->InjectPagingHang != 0 && (ULONG)hw->PagingJobs + 1 == hw->InjectPagingHang) {
         const ULONGLONG poll = hw->PagingFence.Gpu + 0x800;
         ((volatile ULONG*)hw->PagingFence.Va)[0x200] = 0;
-        out[n++] = 8u | (1u << 31) | (3u << 28);        // SDMA_OPCODE_POLL_REG_MEM, mem, func equal
-        out[n++] = (ULONG)poll & 0xFFFFFFFCu;
-        out[n++] = (ULONG)(poll >> 32);
-        out[n++] = 0xDEAD5EEDu;
-        out[n++] = 0xFFFFFFFFu;
-        out[n++] = (0xFFFu << 16) | 10u;
-        GuardLog("liverpool: wddm: TEST paging job %lu: SDMA0 now waits for 0x%llX = 0xDEAD5EED, which never comes",
+        // One poll gives up after 0xFFF retries (measured: a single one with interval 10 did not stop the job), so
+        // 40 of them at the longest interval: seconds of SDMA0 doing nothing, well past the 2 s TDR.
+        for (j = 0; j < 40; j++) {
+            out[n++] = 8u | (1u << 31) | (3u << 28);    // SDMA_OPCODE_POLL_REG_MEM, mem, func equal
+            out[n++] = (ULONG)poll & 0xFFFFFFFCu;
+            out[n++] = (ULONG)(poll >> 32);
+            out[n++] = 0xDEAD5EEDu;
+            out[n++] = 0xFFFFFFFFu;
+            out[n++] = (0xFFFu << 16) | 0xFFFFu;
+        }
+        GuardLog("liverpool: wddm: TEST paging job %lu: SDMA0 now waits for 0x%llX = 0xDEAD5EED, which never comes (40 polls)",
                  hw->InjectPagingHang, poll);
         hw->InjectPagingHang = 0;
     }
