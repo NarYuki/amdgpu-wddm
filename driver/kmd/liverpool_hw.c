@@ -241,6 +241,41 @@ static void RecordClear(void)
     ZwClose(key);
 }
 
+// Numbers of the PS4 port in the state's data key, outside the catalog (interop.c: InteropProven and its strikes).
+NTSTATUS LiverpoolStateNumber(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
+{
+    HANDLE key;
+    NTSTATUS status = DriverStateOpenData(&key);
+
+    *Value = 0;
+    if (!NT_SUCCESS(status)) return status;
+    status = ReadValue(key, Name, Value);
+    ZwClose(key);
+    return status;
+}
+
+NTSTATUS LiverpoolStateStore(_In_z_ PCWSTR Name, ULONG Value)
+{
+    HANDLE key;
+    NTSTATUS status = DriverStateOpenData(&key);
+
+    if (!NT_SUCCESS(status)) return status;
+    status = WriteValue(key, Name, Value);
+    if (NT_SUCCESS(status)) status = ZwFlushKey(key);
+    ZwClose(key);
+    return status;
+}
+
+void LiverpoolStateDelete(_In_z_ PCWSTR Name)
+{
+    HANDLE key;
+
+    if (!NT_SUCCESS(DriverStateOpenData(&key))) return;
+    DeleteValue(key, Name);
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 // ---- the DDI table -----------------------------------------------------------------------------------------------
 //
 // dxgkrnl gets its DDI table in DriverEntry, before any device and so before the software key with Ps4GpuStage can

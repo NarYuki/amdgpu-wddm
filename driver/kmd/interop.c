@@ -45,6 +45,21 @@
 #define INTEROP_SETTING_PROVEN L"InteropProven"            // 1: a start with the path open was confirmed healthy
 #define INTEROP_SETTING_STRIKES L"InteropUncleanStrikes"   // boots in a row that died in a session since then
 #define INTEROP_STRIKES_MAX 2u
+// Outside the state catalog, in its data key (liverpool_hw.c).
+NTSTATUS LiverpoolStateNumber(_In_z_ PCWSTR Name, _Out_ ULONG* Value);
+NTSTATUS LiverpoolStateStore(_In_z_ PCWSTR Name, ULONG Value);
+void LiverpoolStateDelete(_In_z_ PCWSTR Name);
+
+static struct bc250_interop_value InteropRaw(PCWSTR Name)
+{
+    struct bc250_interop_value v;
+    ULONG value = 0;
+    NTSTATUS status = LiverpoolStateNumber(Name, &value);
+    v.value = NT_SUCCESS(status) ? value : 0;
+    v.state = NT_SUCCESS(status) ? BC250_INTEROP_PRESENT :
+              status == STATUS_OBJECT_NAME_NOT_FOUND ? BC250_INTEROP_ABSENT : BC250_INTEROP_UNREADABLE;
+    return v;
+}
 #define INTEROP_BOOT_KEY L"InteropBoot"
 #define INTEROP_BOOT_VALUE L"Marked"
 
@@ -255,8 +270,8 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
     in.closed = InteropQuery(INTEROP_SETTING_CLOSED);
     lastEnd = InteropQuery(INTEROP_SETTING_LAST_END);
     in.boot_record = NT_SUCCESS(GuardVolatileQuery(INTEROP_BOOT_KEY, INTEROP_BOOT_VALUE, &bootRecord)) && bootRecord == 1;
-    proven = InteropQuery(INTEROP_SETTING_PROVEN);
-    strikes = InteropQuery(INTEROP_SETTING_STRIKES);
+    proven = InteropRaw(INTEROP_SETTING_PROVEN);
+    strikes = InteropRaw(INTEROP_SETTING_STRIKES);
     in.tolerate_unclean = proven.state == BC250_INTEROP_PRESENT && proven.value == 1 &&
                           (strikes.state == BC250_INTEROP_ABSENT ||
                            (strikes.state == BC250_INTEROP_PRESENT && strikes.value < INTEROP_STRIKES_MAX));
@@ -266,11 +281,11 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
         GuardLog("interop: the last boot ended in a session without a shutdown (marker of boot %lu); the path is "
                  "proven here, it stays open: strike %lu of %lu, status 0x%08X",
                  in.session.state == BC250_INTEROP_PRESENT ? in.session.value : 0, n, INTEROP_STRIKES_MAX,
-                 (ULONG)InteropStore(INTEROP_SETTING_STRIKES, n));
+                 (ULONG)LiverpoolStateStore(INTEROP_SETTING_STRIKES, n));
     }
     if (d.persist_close) {
-        (void)InteropDelete(INTEROP_SETTING_PROVEN);
-        (void)InteropDelete(INTEROP_SETTING_STRIKES);
+        LiverpoolStateDelete(INTEROP_SETTING_PROVEN);
+        LiverpoolStateDelete(INTEROP_SETTING_STRIKES);
     }
 
     if (d.persist_close) {
@@ -332,8 +347,8 @@ void InteropStartConfirmed(BC250_DEVICE* Device)
     NTSTATUS status;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || s->Work.Effective == 0) return;
-    status = InteropStore(INTEROP_SETTING_PROVEN, 1);
-    (void)InteropDelete(INTEROP_SETTING_STRIKES);
+    status = LiverpoolStateStore(INTEROP_SETTING_PROVEN, 1);
+    LiverpoolStateDelete(INTEROP_SETTING_STRIKES);
     GuardLog("interop: the GPU DWM path ran a confirmed start: proven, 0x%08X", (ULONG)status);
 }
 
