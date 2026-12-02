@@ -73,6 +73,7 @@ static struct bc250_interop_decision Start(REGISTRY* r)
     struct bc250_interop_decision d;
     in.blit = Read(&r->blit); in.cdd = Read(&r->cdd); in.session = Read(&r->session); in.closed = Read(&r->closed);
     in.boot_record = r->bootRecord;
+    in.tolerate_unclean = 0;
     bc250_interop_decide(&in, &d);
     if (d.persist_close) {
         if (r->failWrites) return d;
@@ -274,6 +275,7 @@ int main(void)
         struct bc250_interop_inputs in;
         in.blit = g_Switch[a]; in.cdd = g_Switch[b]; in.session = g_Marker[m]; in.closed = g_Closed[c];
         in.boot_record = (int)k;
+        in.tolerate_unclean = 0;
         memset(&got, 0xA5, sizeof(got));
         bc250_interop_decide(&in, &got);
         Oracle(&in, &want);
@@ -285,6 +287,27 @@ int main(void)
         CHECK(got.persist_close == want.persist_close);
         CHECK(got.clear_closed == want.clear_closed);
         CHECK(got.clear_session == want.clear_session);
+        CHECK(got.tolerated == 0);
+        // The same inputs on a proven path: a dead session closes nothing and is counted, everything else is as before.
+        {
+            struct bc250_interop_decision tol;
+            in.tolerate_unclean = 1;
+            memset(&tol, 0xA5, sizeof(tol));
+            bc250_interop_decide(&in, &tol);
+            if (got.flags & BC250_INTEROP_DECISION_UNCLEAN) {
+                CHECK(tol.tolerated == 1 && !tol.persist_close && tol.clear_session == 1);
+                CHECK(tol.flags & BC250_INTEROP_DECISION_UNCLEAN);
+                CHECK(tol.requested == got.requested);
+                CHECK(tol.reason != BC250_INTEROP_REASON_UNCLEAN);
+                CHECK((tol.effective & ~tol.requested) == 0);
+                CHECK(tol.effective == 0 || tol.reason == BC250_INTEROP_REASON_NONE);
+            } else {
+                CHECK(tol.tolerated == 0 && tol.effective == got.effective && tol.reason == got.reason &&
+                      tol.persist_close == got.persist_close && tol.flags == got.flags &&
+                      tol.clear_closed == got.clear_closed && tol.clear_session == got.clear_session);
+            }
+            in.tolerate_unclean = 0;
+        }
         // Invariants, independent of the oracle's shape.
         CHECK((got.effective & ~got.requested) == 0);
         CHECK(got.effective == 0 || got.reason == BC250_INTEROP_REASON_NONE);

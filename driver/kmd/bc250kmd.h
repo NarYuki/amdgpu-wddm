@@ -711,6 +711,7 @@ void SmuMetricsLogLine(BC250_DEVICE* Device, _In_z_ const char* What);
 struct _BC250_ESCAPE_INTEROP;
 void InteropInitialize(BC250_DEVICE* Device);
 void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN* CddInterop);
+void InteropStartConfirmed(BC250_DEVICE* Device);
 BOOLEAN InteropUserBegin(BC250_DEVICE* Device);
 void InteropUserEnd(BC250_DEVICE* Device);
 void InteropStop(BC250_DEVICE* Device);

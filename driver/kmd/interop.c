@@ -42,6 +42,9 @@
 #define INTEROP_SETTING_LAST_STATE L"InteropLastState"
 #define INTEROP_SETTING_LAST_REASON L"InteropLastReason"
 #define INTEROP_SETTING_LAST_END L"InteropLastEnd"
+#define INTEROP_SETTING_PROVEN L"InteropProven"            // 1: a start with the path open was confirmed healthy
+#define INTEROP_SETTING_STRIKES L"InteropUncleanStrikes"   // boots in a row that died in a session since then
+#define INTEROP_STRIKES_MAX 2u
 #define INTEROP_BOOT_KEY L"InteropBoot"
 #define INTEROP_BOOT_VALUE L"Marked"
 
@@ -239,6 +242,7 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
     struct bc250_interop_value lastEnd;
     ULONG bootRecord = 0, bootId = SharedUserData->BootId;
     NTSTATUS persist = STATUS_SUCCESS;
+    struct bc250_interop_value proven, strikes;
 
     *GpuPresent = *CddInterop = FALSE;
     InteropList(s, TRUE);
@@ -251,7 +255,23 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
     in.closed = InteropQuery(INTEROP_SETTING_CLOSED);
     lastEnd = InteropQuery(INTEROP_SETTING_LAST_END);
     in.boot_record = NT_SUCCESS(GuardVolatileQuery(INTEROP_BOOT_KEY, INTEROP_BOOT_VALUE, &bootRecord)) && bootRecord == 1;
+    proven = InteropQuery(INTEROP_SETTING_PROVEN);
+    strikes = InteropQuery(INTEROP_SETTING_STRIKES);
+    in.tolerate_unclean = proven.state == BC250_INTEROP_PRESENT && proven.value == 1 &&
+                          (strikes.state == BC250_INTEROP_ABSENT ||
+                           (strikes.state == BC250_INTEROP_PRESENT && strikes.value < INTEROP_STRIKES_MAX));
     bc250_interop_decide(&in, &d);
+    if (d.tolerated) {
+        ULONG n = (strikes.state == BC250_INTEROP_PRESENT ? strikes.value : 0) + 1;
+        GuardLog("interop: the last boot ended in a session without a shutdown (marker of boot %lu); the path is "
+                 "proven here, it stays open: strike %lu of %lu, status 0x%08X",
+                 in.session.state == BC250_INTEROP_PRESENT ? in.session.value : 0, n, INTEROP_STRIKES_MAX,
+                 (ULONG)InteropStore(INTEROP_SETTING_STRIKES, n));
+    }
+    if (d.persist_close) {
+        (void)InteropDelete(INTEROP_SETTING_PROVEN);
+        (void)InteropDelete(INTEROP_SETTING_STRIKES);
+    }
 
     if (d.persist_close) {
         // Durable first, like DPM's PersistFallback: the next start must not open them again by itself.
@@ -301,6 +321,20 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
              "blit %lu cdd %lu previous-end %lu",
              d.requested, d.effective, d.reason, bc250_interop_reason_name(d.reason), d.closed_reason,
              s->Work.Flags, in.blit.value, in.cdd.value, s->Work.PreviousEnd);
+}
+
+// The start was confirmed healthy (60 s of presents). With the path open that proves it on this machine: from here
+// on a boot that ends in a session without a shutdown (the power button, a hung reboot) does not close the switches,
+// until INTEROP_STRIKES_MAX boots in a row have ended so before reaching this point again. PASSIVE_LEVEL.
+void InteropStartConfirmed(BC250_DEVICE* Device)
+{
+    BC250_INTEROP_STATE* s = &Device->Interop;
+    NTSTATUS status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || s->Work.Effective == 0) return;
+    status = InteropStore(INTEROP_SETTING_PROVEN, 1);
+    (void)InteropDelete(INTEROP_SETTING_STRIKES);
+    GuardLog("interop: the GPU DWM path ran a confirmed start: proven, 0x%08X", (ULONG)status);
 }
 
 // The first interop Blt present of a DDI device (wddm.c): mark the session before the path is used. Present is

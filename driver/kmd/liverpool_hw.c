@@ -537,13 +537,25 @@ void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG n)
     ULONG arm = 0;
     NTSTATUS status;
 
-    if (!Device->FullWddm || n != 2 || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    // Not any two restarts of a start, which may be days long: an application that hangs the GPU twice (a compute
+    // test, 2026-12-02) left the next boots display-only, and with them every program. A storm is three restarts
+    // each within a minute of the one before; a restart after a quiet minute starts the count again.
+    {
+        static ULONGLONG last;
+        static LONG storm;
+        ULONGLONG now = KeQueryInterruptTime();
+
+        storm = (n <= 1 || now - last > 60ull * 10000000ull) ? 1 : storm + 1;
+        last = now;
+        if (storm != 3) return;
+    }
+    if (!Device->FullWddm || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     if (!NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_FULL_ARM, &arm))) return;
     // The crash record under the armed value: what a start that died leaves. Every later DriverEntry stays on the
     // display-only table until set-stage.cmd arms a new attempt (LvpEntryFullTable, LvpStageDecide).
     status = RecordWrite(LVP_STAGE_FULL_TABLE, arm);
-    GuardLog("liverpool: %ld adapter restarts in this start: crash record written under arm 0x%08X (0x%08X), the next "
-             "driver loads are display-only", n, arm, (ULONG)status);
+    GuardLog("liverpool: three adapter restarts within a minute of each other (%ld in this start): crash record written "
+             "under arm 0x%08X (0x%08X), the next driver loads are display-only", n, arm, (ULONG)status);
 }
 
 void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device)

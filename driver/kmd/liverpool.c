@@ -348,6 +348,7 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
     GuardLog("liverpool: presents for %u s, confirming this start 0x%08X", LIVERPOOL_CONFIRM_SECONDS,
              (ULONG)GuardConfirmStartDurable());
     LiverpoolStageConfirm(Device);
+    InteropStartConfirmed(Device);
 }
 
 // ---- the device life cycle ------------------------------------------------------------------------------------

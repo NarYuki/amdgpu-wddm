@@ -26,7 +26,7 @@ void bc250_interop_decide(const struct bc250_interop_inputs* in, struct bc250_in
 
     out->requested = out->effective = out->closed_reason = out->flags = 0;
     out->reason = BC250_INTEROP_REASON_NOT_RUN;
-    out->persist_close = out->clear_closed = out->clear_session = 0;
+    out->persist_close = out->clear_closed = out->clear_session = out->tolerated = 0;
     if (in == 0) return;
 
     Switch(&in->blit, BC250_INTEROP_BLIT, &requested, &invalid, &unreadable, &both_zero);
@@ -42,7 +42,8 @@ void bc250_interop_decide(const struct bc250_interop_inputs* in, struct bc250_in
     } else if (in->session.state != BC250_INTEROP_ABSENT) {
         out->flags |= BC250_INTEROP_DECISION_UNCLEAN;
         out->clear_session = 1;
-        unclean = 1;
+        if (in->tolerate_unclean) out->tolerated = 1;
+        else unclean = 1;
     }
     if (in->closed.state == BC250_INTEROP_PRESENT) previous = in->closed.value;
 

@@ -45,6 +45,11 @@ struct bc250_interop_inputs {
     struct bc250_interop_value session;         // InteropSession: present while a session is marked
     struct bc250_interop_value closed;          // InteropClosedReason: the driver closed the switches itself
     int boot_record;                            // the volatile record says this boot marked a session already
+    // The path is proven on this machine (a start with it open was confirmed healthy) and fewer than two boots in
+    // a row have died in a session since: a marker of an earlier boot is then a power cut or a hung shutdown, not
+    // the path's doing, and nothing closes. A console is switched off at the button; a path that closed for good
+    // at every such end was never on (PS4, 2026-12-03).
+    int tolerate_unclean;
 };
 
 // Decision flags; the escape's BC250_INTEROP_FLAG_* carry the same bit values.
@@ -61,6 +66,7 @@ struct bc250_interop_decision {
     int persist_close;                          // write both switches 0 and InteropClosedReason = reason
     int clear_closed;                           // delete InteropClosedReason: the operator opened them again
     int clear_session;                          // delete InteropSession (only after persist_close succeeded)
+    int tolerated;                              // a dead session was let pass (tolerate_unclean): one strike more
 };
 
 void bc250_interop_decide(const struct bc250_interop_inputs* in, struct bc250_interop_decision* out);
