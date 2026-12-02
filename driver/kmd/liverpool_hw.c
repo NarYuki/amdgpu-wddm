@@ -572,5 +572,10 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
         WddmGpuFence(Device);
         LiverpoolFullReport(Device);
         WddmLiverpoolFlipReport(Device);
+        // The pairing every DxgkCbNotifyInterrupt owes (Bc250DpcRoutine ends with the same call). Without it the
+        // software VSync's reports, which queue this DPC through WddmReport, reached dxgkrnl's scheduler only when
+        // a fence completion ran the report DPC: ETW showed five VSync DPCs handled in one batch every 78 ms, DWM
+        // leaving its vblank wait by timeout and composing at 12 frames a second (2026-12-02).
+        WddmDpc(Device);
     }
 }
