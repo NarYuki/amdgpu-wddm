@@ -6,6 +6,8 @@
 #ifdef _WIN64
 #define AMDGPU_CPU_UMD_FILE L"bc250d3d.dll"
 #define AMDGPU_HOSTED_UMD_FILE L"bc250d3d_zink.dll"
+// ps4: the application GPU UMD the router loads, next to the router (radeonsi on the WDDM winsys).
+#define AMDGPU_ROUTER_APP_UMD_RELATIVE L"bc250d3d_radeonsi.dll"
 #define AMDGPU_APP_UMD_RELATIVE L"..\\d3d11\\amdgpu_wddm_d3d11.dll"
 #define AMDGPU_D3D11_CONFIG_FILE L"amdgpu_wddm_d3d11.config"
 #define AMDGPU_DXVK_FILE L"amdgpu_wddm_dxvk.dll"
@@ -16,6 +18,8 @@
 #define AMDGPU_CPU_UMD_FILE L"bc250d3d32.dll"
 #define AMDGPU_HOSTED_UMD_FILE L"bc250d3d_zink32.dll"
 #define AMDGPU_APP_UMD_RELATIVE L"..\\d3d11\\amdgpu_wddm_d3d1132.dll"
+// No 32-bit radeonsi UMD yet: the 32-bit router keeps the DXVK shell.
+#define AMDGPU_ROUTER_APP_UMD_RELATIVE AMDGPU_APP_UMD_RELATIVE
 #define AMDGPU_D3D11_CONFIG_FILE L"amdgpu_wddm_d3d1132.config"
 #define AMDGPU_DXVK_FILE L"amdgpu_wddm_dxvk32.dll"
 #define AMDGPU_D3D11_ICD_FILE L"amdgpu_wddm_radv_d3d1132.dll"

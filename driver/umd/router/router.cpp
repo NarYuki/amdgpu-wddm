@@ -37,7 +37,8 @@
 //     Mode                REG_SZ     cpu | allowlist | gpu-default. Absent = cpu (the application kill switch); any
 //                                    other string or value kind = invalid, which routes like cpu
 //     GpuUmdPath          REG_SZ     test loader only, as CpuUmdPath; the shipped router loads
-//                                    ../d3d11/<shell> beside this package's desktop folder.
+//                                    AMDGPU_ROUTER_APP_UMD_RELATIVE: x64 bc250d3d_radeonsi.dll next to this
+//                                    DLL (ps4: radeonsi on WDDM), 32-bit ../d3d11/<shell>.
 //                                    Invalid explicit overrides refuse the GPU route (app-gpu-umd-unset).
 //                                    (32-bit router: GpuUmdPathWow)
 //     Allow               REG_MULTI_SZ  image base names routed to the GPU UMD in allowlist mode
@@ -348,7 +349,7 @@ static void ReadAppConfig(AppConfig *a)
         // must follow this router, not a registry path to the preceding package.
         wchar_t dir[PathChars], candidate[PathChars];
         ModuleDirectory(dir, PathChars);
-        if (dir[0] && _snwprintf_s(candidate, PathChars, _TRUNCATE, L"%ls\\%ls", dir, AMDGPU_APP_UMD_RELATIVE) > 0) {
+        if (dir[0] && _snwprintf_s(candidate, PathChars, _TRUNCATE, L"%ls\\%ls", dir, AMDGPU_ROUTER_APP_UMD_RELATIVE) > 0) {
             const DWORD n = GetFullPathNameW(candidate, PathChars, a->gpu, nullptr);
             if (n && n < PathChars) a->gpu_source = "router-directory";
             else a->gpu[0] = 0;
