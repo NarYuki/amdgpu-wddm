@@ -215,6 +215,31 @@ static __inline LVP_U32 LvpEmitSdmaCopy(LVP_U32* Out, unsigned long long Source,
     return 7;
 }
 
+// COPY, linear sub-window (sub-opcode 4), 32 bits a pixel: a rectangle between two linear surfaces of different
+// pitches in one packet. The layout is Mesa's ac_emit_sdma_copy_linear_sub_window for SDMA 2.0 (CIK): pitches in
+// pixels minus one at bit 16 (14 bits), the size as it is (not minus one). Both surfaces start at the rectangle's
+// first pixel, so every offset is 0. The caller keeps the CIK limits: pitches <= 16384 pixels, width and height
+// below 16384. Thirteen dwords.
+static __inline LVP_U32 LvpEmitSdmaCopyRect32(LVP_U32* Out, unsigned long long Source, LVP_U32 SourcePitchPixels,
+                                              unsigned long long Destination, LVP_U32 DestinationPitchPixels,
+                                              LVP_U32 Width, LVP_U32 Height)
+{
+    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_COPY, 4, 0) | (2u << 29);   // log2(4 bytes a pixel)
+    Out[1] = (LVP_U32)Source;
+    Out[2] = (LVP_U32)(Source >> 32);
+    Out[3] = 0;                                                         // x, y
+    Out[4] = (SourcePitchPixels - 1) << 16;                             // z 0
+    Out[5] = SourcePitchPixels * Height - 1;                            // slice pitch
+    Out[6] = (LVP_U32)Destination;
+    Out[7] = (LVP_U32)(Destination >> 32);
+    Out[8] = 0;
+    Out[9] = (DestinationPitchPixels - 1) << 16;
+    Out[10] = DestinationPitchPixels * Height - 1;
+    Out[11] = Width | (Height << 16);
+    Out[12] = 1;                                                        // depth
+    return 13;
+}
+
 // cik_sdma_vm_write_pte: WRITE, linear, of Count 64 bit values Value, Value + Increment, ... This is the packet that
 // does not work directly in the ring on Liverpool; Linux uses it inside IBs. 4 + 2 * Count dwords.
 static __inline LVP_U32 LvpEmitSdmaWriteEntries(LVP_U32* Out, unsigned long long Destination, unsigned long long Value,

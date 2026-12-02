@@ -69,6 +69,7 @@ void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG Restarts);   /
 void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device);     // flips, VSync and flip copies, every 10 s
 extern volatile LONG g_LiverpoolVramLimitMb;                 // liverpool_hw.c: registry Ps4GpuVramLimitMB
 extern volatile LONG g_LiverpoolPageFlip;                    // liverpool_hw.c: registry Ps4GpuPageFlip (absent: 1)
+extern volatile LONG g_LiverpoolSubWindowCopy;               // liverpool_hw.c: registry Ps4GpuSubWindowCopy (absent: 1)
 extern volatile LONG g_LiverpoolPerfLog;                     // liverpool_hw.c: registry Ps4GpuPerfLog
 void WddmLiverpoolVBlank(_In_ BC250_DEVICE* Device);        // wddm.c: a V_UPDATE of the display, from LiverpoolDpc
 

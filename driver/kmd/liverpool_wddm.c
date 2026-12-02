@@ -452,6 +452,16 @@ BOOLEAN LiverpoolRectCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULON
         return LiverpoolFrameCopy(Device, SourceMc, DestinationMc, RowBytes * Rows);
     if (InterlockedCompareExchange(&g_FrameCopyMutexReady, 1, 0) == 0) ExInitializeFastMutex(&g_FrameCopyMutex);
     ExAcquireFastMutex(&g_FrameCopyMutex);
+    // One sub-window packet and one wait for the whole rectangle when it fits the packet's fields (it does for every
+    // 32 bit surface up to 16383 pixels a side). Row by row, 16 rows a submission, a 1280x720 window present took
+    // 90 ms (68 submissions, each waited for); Ps4GpuSubWindowCopy 0 goes back to that, to compare.
+    if (g_LiverpoolSubWindowCopy && ((SourcePitch | DestinationPitch | RowBytes) & 3u) == 0 && SourcePitch <= 4u * 16384u &&
+        DestinationPitch <= 4u * 16384u && RowBytes < 4u * 16384u && Rows < 16384u && RowBytes <= SourcePitch &&
+        RowBytes <= DestinationPitch && ((SourceMc | DestinationMc) & 3ull) == 0) {
+        n = LvpEmitSdmaCopyRect32(packet, SourceMc, SourcePitch / 4, DestinationMc, DestinationPitch / 4, RowBytes / 4, Rows);
+        ok = LvpFrameCopyBatch(hw, packet, n, &waited);
+        row = Rows;
+    }
     while (ok && row < Rows && !g_FrameCopyClosed) {
         for (n = 0; row < Rows && n + 7u <= 16u * 7u; row++)
             n += LvpEmitSdmaCopy(packet + n, SourceMc + (ULONGLONG)row * SourcePitch,
