@@ -8891,7 +8891,12 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
     // BD-167 (V2): the software Present packet is built by this driver's own Present DDI for the CDD/DWM, so it
     // is admitted only from the context classes dxgkrnl builds those on (SystemContext or GdiContext), not from
     // any non-UMD context. The BC250_PRESENT_PACKET_MAGIC below still validates the record itself.
-    if (context != NULL && !context->UmdContext && (context->SystemContext || context->GdiContext) &&
+    // ps4 (radeonsi UMD, 2026-12-02): an application's redirected Blt present arrives on the non-UMD context its
+    // UMD created through pfnCreateContextVirtualCb, with the packet built by this driver's DdiPresent like the
+    // CDD's. Such a context is neither SystemContext nor GdiContext, and the packet was refused ("malformed"), so
+    // windowed D3D apps never reached DWM's redirection surface. The packet is KMD-built private data (the UMD's
+    // own bytes are DmaBufferUmdPrivateData, required to be empty below), so any non-UMD context is admitted.
+    if (context != NULL && !context->UmdContext &&
         pSubmitCommand->Flags.Present &&
         pSubmitCommand->DmaBufferUmdPrivateDataSize == 0 &&
         pSubmitCommand->pDmaBufferPrivateData != NULL &&
@@ -8918,7 +8923,20 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
     // E26 packets are CPU commands, never GFX IBs, even if malformed.
     if (pSubmitCommand->Flags.Present)
     {
-        GuardLog("wddm: malformed virtual present rejected");
+        static volatile LONG rejectedLogs;
+        if (InterlockedIncrement(&rejectedLogs) <= 16) {
+            const ULONG magic = (pSubmitCommand->pDmaBufferPrivateData != NULL &&
+                                 pSubmitCommand->DmaBufferPrivateDataSize >= sizeof(ULONG))
+                                    ? *(const ULONG*)pSubmitCommand->pDmaBufferPrivateData : 0;
+            GuardLog("wddm: malformed virtual present rejected: ctx%p umd%u system%u gdi%u private %u (need %u) "
+                     "umdprivate %u magic %08lX rects %lu",
+                     (void*)context, context ? (UINT)context->UmdContext : 0, context ? (UINT)context->SystemContext : 0,
+                     context ? (UINT)context->GdiContext : 0, pSubmitCommand->DmaBufferPrivateDataSize,
+                     (UINT)sizeof(BC250_PRESENT_PACKET), pSubmitCommand->DmaBufferUmdPrivateDataSize, magic,
+                     (pSubmitCommand->pDmaBufferPrivateData != NULL &&
+                      pSubmitCommand->DmaBufferPrivateDataSize >= sizeof(BC250_PRESENT_PACKET))
+                         ? (ULONG)((const BC250_PRESENT_PACKET*)pSubmitCommand->pDmaBufferPrivateData)->RectCount : 0ul);
+        }
         return STATUS_INVALID_PARAMETER;
     }
 
