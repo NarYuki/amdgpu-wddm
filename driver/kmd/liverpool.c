@@ -91,6 +91,10 @@ BOOLEAN LiverpoolSetting(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
     // the firmware's scan-out (no flip, no display register); 4 KiB mappings. Every other gate stays closed.
     static const struct { PCWSTR Name; ULONG Value; } full[] = {
         { L"EnableGpuVa", 1 }, { L"EnablePagingNode", 1 }, { L"EnablePresentBlit", 1 }, { L"LargePages", 0 },
+        // Variable memory (a carve-out of 256 MiB to 2 GiB): a VRAM-heap allocation that is not a scan-out may also
+        // live in system memory, second in its preference order. Closed, a full local segment refused the
+        // allocation and the UMD's caller crashed (d3d11mem.exe with Ps4GpuVramLimitMB 256, 2026-12-02).
+        { L"EnableSharedResidency", 1 },
     };
 
     *Value = 0;
