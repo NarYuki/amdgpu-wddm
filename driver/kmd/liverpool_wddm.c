@@ -278,28 +278,19 @@ static volatile LONG64 g_FrameCopyWinTotalUs;
 static FAST_MUTEX g_FrameCopyMutex;
 static volatile LONG g_FrameCopyMutexReady;
 
-BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes)
+// One SDMA1 submission of the copy packets in Packet (room for the fence behind them), waited for. The caller holds
+// g_FrameCopyMutex. FALSE closes the path for the rest of the start.
+static BOOLEAN LvpFrameCopyBatch(_In_ LVP_HW* hw, _Inout_ ULONG* packet, ULONG n, _Out_ ULONG* Waited)
 {
-    LVP_HW* hw = Hw(Device);
-    ULONG packet[16u * 7u + 16u], n = 0, done, waited, seq;
-    BOOLEAN ok = FALSE;
+    ULONG waited = 0;
+    const ULONG seq = (ULONG)InterlockedIncrement(&g_FrameCopySeq) | 0x40000000u;
     LARGE_INTEGER tick;
 
-    if (hw == NULL || hw->Mmio == NULL || !hw->SdmaRunning || g_FrameCopyClosed || Bytes == 0 ||
-        Bytes > 16u * LVP_FRAME_COPY_CHUNK || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return FALSE;
-    if (InterlockedCompareExchange(&g_FrameCopyMutexReady, 1, 0) == 0) ExInitializeFastMutex(&g_FrameCopyMutex);
-    ExAcquireFastMutex(&g_FrameCopyMutex);
-    if (g_FrameCopyClosed) goto out;
-    for (done = 0; done < Bytes; done += LVP_FRAME_COPY_CHUNK) {
-        const ULONG piece = Bytes - done < LVP_FRAME_COPY_CHUNK ? Bytes - done : LVP_FRAME_COPY_CHUNK;
-        n += LvpEmitSdmaCopy(packet + n, SourceMc + done, DestinationMc + done, piece);
-    }
-    seq = (ULONG)InterlockedIncrement(&g_FrameCopySeq) | 0x40000000u;
+    *Waited = 0;
     hw->WbData[LVP_WB_SDMA1_FENCE] = 0;
     KeMemoryBarrier();
     n += LvpEmitSdmaFence(packet + n, hw->Wb.Gpu + LVP_WB_SDMA1_FENCE * 4, seq);
-    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) goto out;
+    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) return FALSE;
     {
         const ULONGLONG submitted = KeQueryInterruptTime();
         for (waited = 0; waited < LVP_FRAME_COPY_SPIN_US && hw->WbData[LVP_WB_SDMA1_FENCE] != seq; waited += 10)
@@ -314,14 +305,36 @@ BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULO
             if (us > g_FrameCopyWinMaxUs) InterlockedExchange(&g_FrameCopyWinMaxUs, us);
         }
     }
-    ok = hw->WbData[LVP_WB_SDMA1_FENCE] == seq;
-    if (!ok) {
+    *Waited = waited;
+    if (hw->WbData[LVP_WB_SDMA1_FENCE] != seq) {
         InterlockedExchange(&g_FrameCopyClosed, 1);
         GuardLog("liverpool: frame copy: FAIL no fence after %lu us (0x%X, want 0x%X), rptr 0x%X status 0x%08X: SDMA1 "
                  "closed for this start", waited, hw->WbData[LVP_WB_SDMA1_FENCE], seq,
                  LvpRead(hw, LVP_mmSDMA0_GFX_RB_RPTR + LVP_SDMA1_REGISTER_OFFSET),
                  LvpRead(hw, LVP_mmSDMA0_STATUS_REG + LVP_SDMA1_REGISTER_OFFSET));
-    } else {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes)
+{
+    LVP_HW* hw = Hw(Device);
+    ULONG packet[16u * 7u + 16u], n = 0, done, waited = 0;
+    BOOLEAN ok = FALSE;
+
+    if (hw == NULL || hw->Mmio == NULL || !hw->SdmaRunning || g_FrameCopyClosed || Bytes == 0 ||
+        Bytes > 16u * LVP_FRAME_COPY_CHUNK || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    if (InterlockedCompareExchange(&g_FrameCopyMutexReady, 1, 0) == 0) ExInitializeFastMutex(&g_FrameCopyMutex);
+    ExAcquireFastMutex(&g_FrameCopyMutex);
+    if (g_FrameCopyClosed) goto out;
+    for (done = 0; done < Bytes; done += LVP_FRAME_COPY_CHUNK) {
+        const ULONG piece = Bytes - done < LVP_FRAME_COPY_CHUNK ? Bytes - done : LVP_FRAME_COPY_CHUNK;
+        n += LvpEmitSdmaCopy(packet + n, SourceMc + done, DestinationMc + done, piece);
+    }
+    ok = LvpFrameCopyBatch(hw, packet, n, &waited);
+    if (ok) {
         const LONG copies = InterlockedIncrement(&g_FrameCopies);
         if ((LONG)waited > g_FrameCopyMaxUs) InterlockedExchange(&g_FrameCopyMaxUs, (LONG)waited);
         if (copies <= 3)
@@ -330,6 +343,41 @@ BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULO
     }
 out:
     ExReleaseFastMutex(&g_FrameCopyMutex);
+    return ok;
+}
+
+// A rectangle between two linear surfaces of any pitch: one linear COPY packet per row (the packet LiverpoolFrameCopy
+// uses, the only one tested on this chip), 16 rows to a submission. An application's redirected Blt present is this:
+// its back buffer into DWM's redirection surface, at a different place and pitch. By CPU it read VRAM at 3 MB/s,
+// about a second for one window inside SubmitCommandVirtual (2026-12-02). SourceMc and DestinationMc are the first
+// byte of the first row. PASSIVE_LEVEL.
+BOOLEAN LiverpoolRectCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONG SourcePitch, ULONGLONG DestinationMc,
+                          ULONG DestinationPitch, ULONG RowBytes, ULONG Rows)
+{
+    LVP_HW* hw = Hw(Device);
+    ULONG packet[16u * 7u + 16u], n, row = 0, waited = 0;
+    BOOLEAN ok = TRUE;
+    static volatile LONG rects;
+
+    if (hw == NULL || hw->Mmio == NULL || !hw->SdmaRunning || g_FrameCopyClosed || RowBytes == 0 || Rows == 0 ||
+        RowBytes > LVP_FRAME_COPY_CHUNK || Rows > 16384u || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    // Whole rows of one layout are one block.
+    if (SourcePitch == DestinationPitch && RowBytes == SourcePitch && (ULONGLONG)RowBytes * Rows <= 16ull * LVP_FRAME_COPY_CHUNK)
+        return LiverpoolFrameCopy(Device, SourceMc, DestinationMc, RowBytes * Rows);
+    if (InterlockedCompareExchange(&g_FrameCopyMutexReady, 1, 0) == 0) ExInitializeFastMutex(&g_FrameCopyMutex);
+    ExAcquireFastMutex(&g_FrameCopyMutex);
+    while (ok && row < Rows && !g_FrameCopyClosed) {
+        for (n = 0; row < Rows && n + 7u <= 16u * 7u; row++)
+            n += LvpEmitSdmaCopy(packet + n, SourceMc + (ULONGLONG)row * SourcePitch,
+                                 DestinationMc + (ULONGLONG)row * DestinationPitch, RowBytes);
+        ok = LvpFrameCopyBatch(hw, packet, n, &waited);
+    }
+    ok = ok && row == Rows;
+    ExReleaseFastMutex(&g_FrameCopyMutex);
+    if (ok && InterlockedIncrement(&rects) <= 3)
+        GuardLog("liverpool: rect copy: %lu rows of %lu bytes, pitch %lu -> %lu, 0x%llX -> 0x%llX", Rows, RowBytes,
+                 SourcePitch, DestinationPitch, SourceMc, DestinationMc);
     return ok;
 }
 

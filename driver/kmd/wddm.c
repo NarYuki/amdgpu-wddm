@@ -10341,6 +10341,33 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
         if (bottom > (LONG)dstHeight) bottom = (LONG)dstHeight;
         if (left + dx < 0 || top + dy < 0 || right + dx > (LONG)alloc->Width || bottom + dy > (LONG)alloc->Height) continue;
         if (right <= left || bottom <= top) continue;
+        // Liverpool: the rectangle on SDMA1, whatever its place and the two pitches (LiverpoolRectCopy). The CPU loop
+        // below stays for a byte-order change, a flip target and a start whose SDMA1 path closed.
+        if (device->Liverpool && device->FullWddm && !toFlip && device->VramEnabled &&
+            WddmRedFirst(alloc->Format) == destinationRedFirst && (!destinationPrimary || !WddmRedFirst(alloc->Format)))
+        {
+            const ULONGLONG vram = (ULONGLONG)device->VramPhysical.QuadPart, mc = device->VramMcBase;
+            const ULONGLONG postPhysical = (ULONGLONG)post->PhysicAddress.QuadPart;
+            const BOOLEAN postInVram = postPhysical >= vram && postPhysical - vram < device->VramLength;
+            const ULONGLONG target = destinationFirst != 0 ? destinationFirst : (destinationMap == NULL && postInVram ? postPhysical : 0);
+            const ULONG bytes = (ULONG)(right - left) * 4u, n = (ULONG)(bottom - top);
+            const ULONGLONG srcOff = (ULONGLONG)(top + dy) * alloc->Pitch + (ULONGLONG)(left + dx) * 4;
+            const ULONGLONG dstOff = (ULONGLONG)top * dstPitch + (ULONGLONG)left * 4;
+            const BOOLEAN mirror = destinationPrimary && !device->VidPnFlipEnabled;
+            if (target != 0 && first >= vram &&
+                srcOff + (ULONGLONG)(n - 1) * alloc->Pitch + bytes <= alloc->Size &&
+                dstOff + (ULONGLONG)(n - 1) * dstPitch + bytes <= dstLength &&
+                (!mirror || (postInVram && right <= (LONG)post->Width && bottom <= (LONG)post->Height &&
+                             (ULONGLONG)top * post->Pitch + (ULONGLONG)left * 4 + (ULONGLONG)(n - 1) * post->Pitch + bytes <= framebufferLength)) &&
+                LiverpoolRectCopy(device, first - vram + mc + srcOff, alloc->Pitch, target - vram + mc + dstOff, dstPitch, bytes, n) &&
+                (!mirror || LiverpoolRectCopy(device, first - vram + mc + srcOff, alloc->Pitch,
+                                              postPhysical - vram + mc + (ULONGLONG)top * post->Pitch + (ULONGLONG)left * 4,
+                                              post->Pitch, bytes, n)))
+            {
+                rows += n;
+                continue;
+            }
+        }
         for (y = top; y < bottom; y++)
         {
             // Use the selected target's actual pitch and bounded allocation.
