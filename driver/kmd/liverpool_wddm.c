@@ -566,6 +566,14 @@ BOOLEAN LiverpoolNode0Recover(_Inout_ BC250_DEVICE* Device)
              "VM fault 0x%08X addr 0x%08X", hw->Node0Seq, before, LvpRead(hw, LVP_mmCP_STAT), LvpRead(hw, LVP_mmGRBM_STATUS),
              LvpRead(hw, LVP_mmCP_RB0_RPTR), hw->Gfx.Wptr, LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS),
              LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR));
+    // Where the CP stands in the job (gfx_7_2_d.h, read only): the IB it is in and how much of it is left, the header
+    // of the packet the micro engine and the prefetch parser have, and what the CP says it waits for. With the
+    // user-mode driver's IB dump (BC250_DUMP_IBS) this names the packet that did not end.
+    GuardLog("liverpool: node0: stalled in IB1 0x%02X%08X left %lu dw, IB2 0x%02X%08X left %lu dw; ME header 0x%08X PFP "
+             "header 0x%08X; STALLED 1/2/3 0x%08X 0x%08X 0x%08X BUSY 0x%08X CNTX 0x%08X",
+             LvpRead(hw, 0xC0CDu) & 0xFFu, LvpRead(hw, 0xC0CCu), LvpRead(hw, 0xC0CEu), LvpRead(hw, 0xC0D0u) & 0xFFu,
+             LvpRead(hw, 0xC0CFu), LvpRead(hw, 0xC0D1u), LvpRead(hw, 0x21A1u), LvpRead(hw, 0x21A2u), LvpRead(hw, 0x219Du),
+             LvpRead(hw, 0x219Eu), LvpRead(hw, 0x219Cu), LvpRead(hw, 0x219Fu), LvpRead(hw, 0x21B8u));
     status = LvpGfxRestart(hw);
     InterlockedIncrement(&hw->Node0Resets);
     // Faults of the dead job out of the way, then the fence where the ring now is: nothing of it is in flight.
