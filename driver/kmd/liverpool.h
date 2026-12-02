@@ -107,4 +107,5 @@ BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) 
 BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);
 // A VRAM-to-VRAM copy of MC addresses on SDMA1, waited for (PASSIVE_LEVEL). FALSE: not done, copy by CPU.
 BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes);
+void LiverpoolFrameCopyStats(_Out_ LONG* Count, _Out_ LONG* AvgUs, _Out_ LONG* MaxUs);
 BOOLEAN GfxLiverpoolPagingRecover(_Inout_ BC250_DEVICE* Device);     // gfx.c: SDMA reset when node 1 did not retire

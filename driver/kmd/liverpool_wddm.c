@@ -268,6 +268,13 @@ BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device)
 #define LVP_FRAME_COPY_CHUNK    0x100000u
 #define LVP_FRAME_COPY_POLL_US  200000u
 static volatile LONG g_FrameCopyClosed, g_FrameCopySeq, g_FrameCopies, g_FrameCopyMaxUs;
+// Per report window (LiverpoolFrameCopyStats): copies, total and longest time from submit to fence, in us.
+static volatile LONG g_FrameCopyWinCount, g_FrameCopyWinMaxUs;
+static volatile LONG64 g_FrameCopyWinTotalUs;
+// The first part of the wait spins (KeStallExecutionProcessor) instead of sleeping: a sleep of 250 us lasts a
+// whole system timer tick (15.6 ms at the default resolution), and the copies were measured at up to 73 ms each
+// with the desktop at ~10 fps (2026-12-02), while 8 MB on SDMA takes a few ms.
+#define LVP_FRAME_COPY_SPIN_US  8000u
 static FAST_MUTEX g_FrameCopyMutex;
 static volatile LONG g_FrameCopyMutexReady;
 
@@ -293,9 +300,20 @@ BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULO
     KeMemoryBarrier();
     n += LvpEmitSdmaFence(packet + n, hw->Wb.Gpu + LVP_WB_SDMA1_FENCE * 4, seq);
     if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) goto out;
-    tick.QuadPart = -2500;      // 250 us
-    for (waited = 0; waited < LVP_FRAME_COPY_POLL_US && hw->WbData[LVP_WB_SDMA1_FENCE] != seq; waited += 250)
-        KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    {
+        const ULONGLONG submitted = KeQueryInterruptTime();
+        for (waited = 0; waited < LVP_FRAME_COPY_SPIN_US && hw->WbData[LVP_WB_SDMA1_FENCE] != seq; waited += 10)
+            KeStallExecutionProcessor(10);
+        tick.QuadPart = -2500;      // 250 us asked for, a timer tick in practice
+        for (; waited < LVP_FRAME_COPY_POLL_US && hw->WbData[LVP_WB_SDMA1_FENCE] != seq; waited += 250)
+            KeDelayExecutionThread(KernelMode, FALSE, &tick);
+        if (hw->WbData[LVP_WB_SDMA1_FENCE] == seq) {
+            const LONG us = (LONG)((KeQueryInterruptTime() - submitted) / 10ull);
+            InterlockedIncrement(&g_FrameCopyWinCount);
+            InterlockedAdd64(&g_FrameCopyWinTotalUs, us);
+            if (us > g_FrameCopyWinMaxUs) InterlockedExchange(&g_FrameCopyWinMaxUs, us);
+        }
+    }
     ok = hw->WbData[LVP_WB_SDMA1_FENCE] == seq;
     if (!ok) {
         InterlockedExchange(&g_FrameCopyClosed, 1);
@@ -313,6 +331,16 @@ BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULO
 out:
     ExReleaseFastMutex(&g_FrameCopyMutex);
     return ok;
+}
+
+// The frame copies since the last call: count, average and longest submit-to-fence time in us. Resets the window.
+void LiverpoolFrameCopyStats(_Out_ LONG* Count, _Out_ LONG* AvgUs, _Out_ LONG* MaxUs)
+{
+    const LONG n = InterlockedExchange(&g_FrameCopyWinCount, 0);
+    const LONG64 total = InterlockedExchange64(&g_FrameCopyWinTotalUs, 0);
+    *Count = n;
+    *AvgUs = n ? (LONG)(total / n) : 0;
+    *MaxUs = InterlockedExchange(&g_FrameCopyWinMaxUs, 0);
 }
 
 // ---- node 0: the GFX ring ---------------------------------------------------------------------------------------

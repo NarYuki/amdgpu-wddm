@@ -10396,6 +10396,7 @@ static volatile LONG g_LvpFlipCopyBusy;
 static volatile LONG64 g_LvpFlipCopyLast;           // card address of the last copy
 static volatile LONG64 g_LvpFlipCopyStamp;          // interrupt time of the last kick
 static volatile LONG g_LvpFlipCopies, g_LvpFlipCopySkips, g_LvpFlipCopyMaxMs, g_LvpFlipCopyLogged;
+static volatile LONG g_LvpFlipQueueMaxMs;  // kick (VSync DPC) to work-item start, per report window
 
 static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
 {
@@ -10407,6 +10408,10 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
     const ULONGLONG start = KeQueryInterruptTime();
     LONGLONG card;
     ULONGLONG physical = 0;
+    {
+        const LONG queued = (LONG)((start - (ULONGLONG)InterlockedCompareExchange64(&g_LvpFlipCopyStamp, 0, 0)) / 10000ull);
+        if (queued > g_LvpFlipQueueMaxMs) InterlockedExchange(&g_LvpFlipQueueMaxMs, queued);
+    }
     ULONG pitch, rows, y;
     SIZE_T bytes;
     BOOLEAN swap;
@@ -10500,8 +10505,16 @@ void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
     static ULONGLONG last;
     BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
     const ULONGLONG now = KeQueryInterruptTime();
+    static LONG presentsBefore;
+    LONG copies = 0, avgUs = 0, maxUs = 0, presents;
     if (wddm == NULL || (last != 0 && now - last < 100000000ull)) return;
     last = now;
+    LiverpoolFrameCopyStats(&copies, &avgUs, &maxUs);
+    presents = wddm->Calls[WddmDdiPresent];
+    GuardLog("liverpool: frame copies in 10 s: %ld (avg %ld us, max %ld us), presents %ld (%ld/s), flip-by-copy queue "
+             "latency max %ld ms", copies, avgUs, maxUs, presents - presentsBefore, (presents - presentsBefore) / 10,
+             InterlockedExchange(&g_LvpFlipQueueMaxMs, 0));
+    presentsBefore = presents;
     GuardLog("liverpool: flips: svpa %ld (dirql %ld) changed %ld, vsync armed %u on %u ticks %ld reports %ld, owed %u "
              "primary 0x%llX, ctxless %ld, copies %ld (%ld ms max) skips %ld",
              wddm->Calls[WddmDdiSetVidPnSourceAddress], wddm->FlipsAboveDispatch, wddm->Flips, (UINT)wddm->VSyncArmed,
