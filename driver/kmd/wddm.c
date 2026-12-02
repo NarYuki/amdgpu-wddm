@@ -10157,15 +10157,40 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
         BC250_WDDM_OBJECT* destination = WddmIndexedObject(wddm, (HANDLE)(ULONG_PTR)raw[8], BC250_WDDM_MAGIC_OPENED);
         ULONGLONG dstFirst = 0, dstLast = 0, primaryPhysical = 0;
         const BC250_WDDM_ALLOCATION_PRIVATE* d = destination ? &destination->Allocation : NULL;
-        if (d == NULL || d->Width == 0 || d->Height == 0 || d->Pitch < d->Width * 4ull ||
-            d->Size < (ULONGLONG)d->Pitch * d->Height || d->Size > 0x10000000ull ||
-            !WddmLinearColorFormat(d->Format) ||
-            raw[9] > MAXULONGLONG - d->Size ||
-            !Bc250PresentVramRange(Context,WddmPresentTranslate,raw[9],d->Size,&dstFirst,&dstLast) ||
-            (dstFirst < last + 1 && first < dstLast + 1))
+        const char* refused = NULL;
+        const UINT dstSegment = (UINT)(raw[11] & 0xFFFFu);
+        if (d == NULL) refused = "not an allocation of ours";
+        else if (d->Width == 0 || d->Height == 0 || d->Pitch < d->Width * 4ull ||
+                 d->Size < (ULONGLONG)d->Pitch * d->Height || d->Size > 0x10000000ull) refused = "geometry";
+        else if (!WddmLinearColorFormat(d->Format)) refused = "format";
+        else if (raw[9] <= MAXULONGLONG - d->Size &&
+                 Bc250PresentVramRange(Context,WddmPresentTranslate,raw[9],d->Size,&dstFirst,&dstLast)) {
+            // the destination's VA, through this context's page tables
+        } else {
+            // ps4: an application's redirected present runs on the app's context, whose address space does not
+            // map DWM's redirection surface (that VA is DWM's). The allocation list also gives its place in its
+            // segment: a VRAM-segment destination is reached by that, contiguous like every VRAM allocation here.
+            // PhysicalAddress is the segment address, which for this segment includes the advertised MC base
+            // (the descriptor's BaseAddress, as in WddmLocalPagingEndpoint).
+            ULONGLONG cpuPhysical = 0;
+            if (dstSegment == BC250_WDDM_SEGMENT_VRAM &&
+                DcnTranslateCardAddress(raw[10], device->VramMcBase, (ULONGLONG)device->VramPhysical.QuadPart,
+                                        device->VramLength, &cpuPhysical) &&
+                cpuPhysical - (ULONGLONG)device->VramPhysical.QuadPart <= device->VramLength - d->Size) {
+                dstFirst = cpuPhysical;
+                dstLast = dstFirst + d->Size - 1;
+            } else refused = "destination VA not mapped in this context and not in the VRAM segment";
+        }
+        if (refused == NULL && dstFirst < last + 1 && first < dstLast + 1) refused = "overlaps the source";
+        if (refused != NULL)
         {
+            static volatile LONG refusedLogs;
             InterlockedIncrement(&wddm->BlitSkips);
-            GuardLog("wddm: blit refused destination geometry, mapping or overlap");
+            if (InterlockedIncrement(&refusedLogs) <= 32)
+                GuardLog("wddm: blit refused destination: %s (%ux%u pitch %u format %u size 0x%llX va 0x%llX segment %u "
+                         "offset 0x%llX; source 0x%llX..0x%llX)", refused, d ? d->Width : 0, d ? d->Height : 0,
+                         d ? d->Pitch : 0, d ? (UINT)d->Format : 0, d ? d->Size : 0ull, raw[9], dstSegment, raw[10],
+                         first, last);
             WddmEndBlitSource(device, map, probed);
             return;
         }
