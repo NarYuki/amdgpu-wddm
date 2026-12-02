@@ -4520,6 +4520,12 @@ BOOLEAN WddmPrimaryProgrammed(_In_ const BC250_DEVICE* Device, _Out_ ULONG* Sequ
 
 // ---- start, stop, DPC ------------------------------------------------------------------------------------------
 
+// ps4 (variable memory): VramLimitMegabytes of the Parameters key, latched at the adapter start. Non-zero and below
+// the carve-out, the local segment ends there, as if the loader had carved that much (vram.txt 256/512/1024):
+// what the desktop and the UMDs do with a small local segment and the shared pool can then be measured without
+// a cold boot through Orbis. The memory above the limit is simply not offered. 0 (absent) is the whole carve-out.
+static ULONGLONG g_VramLimitBytes;
+
 static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG* Offset, _Out_ ULONGLONG* Length,
                                 _Out_ ULONGLONG* TableOffset, _Out_ ULONGLONG* TableLength);
 
@@ -4864,6 +4870,15 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
         GuardLog("wddm: POST display target %u is not ours, vsync reports name child 0x%X",
                  (ULONG)Device->Post.TargetId, (ULONG)BC250_CHILD_UID);
     wddm->VSyncLast = KeQueryPerformanceCounter(&wddm->VSyncFrequency);
+    {
+        // 64 MiB is the least that holds the firmware framebuffer, the page tables and a few primaries.
+        const ULONG mb=GuardReadSetting(L"VramLimitMegabytes",0);
+        g_VramLimitBytes=(mb>=64u && mb<=4096u)?(ULONGLONG)mb*1024ull*1024ull:0;
+        if (mb!=0)
+            GuardLog("wddm: VramLimitMegabytes %lu: the local segment ends at %llu MiB of the %llu MiB carve-out%s",mb,
+                     g_VramLimitBytes/(1024ull*1024ull),Device->VramLength/(1024ull*1024ull),
+                     g_VramLimitBytes?"":" (ignored: 64..4096)");
+    }
     // Production full WDDM requires its GPU VA/paging resources at admission.
     GuardStartSubStep(L"gpu-va-layout");
     // A carve-out with no room above its first 1 GiB physical boundary gets no large pages, not a failed start.
@@ -5347,6 +5362,7 @@ static BOOLEAN WddmMemoryLayout(_In_ const BC250_DEVICE* Device, _Out_ ULONGLONG
     *Offset=*Length=*TableOffset=*TableLength=0;
     if (!Device->VramEnabled || Device->VramLength<=BC250_VRAM_TOP_RESERVED) return FALSE;
     limit=Device->VramLength-BC250_VRAM_TOP_RESERVED;
+    if (g_VramLimitBytes!=0 && g_VramLimitBytes<limit) limit=g_VramLimitBytes;
     // A missing BAR0 identity is not proof that the displayed POST buffer lies
     // outside VRAM. Resolve it through either verified view before admitting VidMm.
     // BD-341: a start without a firmware display has the firmware's possible scan-out range at offset 0.
