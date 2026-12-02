@@ -2069,6 +2069,17 @@ static void WddmGfxHeadLocked(BC250_WDDM* Wddm)
     if (!Wddm->Stopping) KeSetTimer(&Wddm->SubmitTimer, due, &Wddm->SubmitDpc);
 }
 
+// ps4 latency counters, per 10 s report window (WddmLiverpoolFlipReport): submit -> fence retire, flip publish ->
+// the VSync report that names it, and the software VSync interval. All in us.
+static volatile LONG g_LatFenceCount, g_LatFenceMaxUs, g_LatFlipCount, g_LatFlipMaxUs, g_VsyncCount, g_VsyncMaxUs;
+static volatile LONG64 g_LatFenceTotalUs, g_LatFlipTotalUs, g_VsyncTotalUs, g_FlipStamp, g_FlipAddress, g_VsyncLast;
+static void LatAdd(volatile LONG* Count, volatile LONG64* Total, volatile LONG* Max, LONG Us)
+{
+    InterlockedIncrement(Count);
+    InterlockedAdd64(Total, Us);
+    if (Us > *Max) InterlockedExchange(Max, Us);
+}
+
 void WddmGpuFence(_Inout_ BC250_DEVICE* Device)
 {
     BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
@@ -2085,6 +2096,9 @@ void WddmGpuFence(_Inout_ BC250_DEVICE* Device)
         done = TRUE;
         node = job->Node;
         fence = job->ReportFence;
+        if (job->Submitted != 0ull)
+            LatAdd(&g_LatFenceCount, &g_LatFenceTotalUs, &g_LatFenceMaxUs,
+                   (LONG)((KeQueryInterruptTime() - job->Submitted) / 10ull));
         HipJournalComplete(job->HipJournalId);
         Bc250GfxQueuePop(&wddm->GfxPending);
         if (!wddm->GfxPending.Count && wddm->DeferredValid) {
@@ -3314,6 +3328,11 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
 
     // The phase is kept whether or not anyone is listening, so that GetScanLine answers the same way either way.
     wddm->VSyncLast = KeQueryPerformanceCounter(&wddm->VSyncFrequency);
+    {
+        const LONG64 now = (LONG64)KeQueryInterruptTime();
+        const LONG64 prev = InterlockedExchange64(&g_VsyncLast, now);
+        if (prev != 0) LatAdd(&g_VsyncCount, &g_VsyncTotalUs, &g_VsyncMaxUs, (LONG)((now - prev) / 10));
+    }
     InterlockedExchange64(&wddm->RingGapLastVsyncQpc, wddm->VSyncLast.QuadPart);   // C48: the software source
     InterlockedIncrement(&wddm->RingGapVsyncStampsTimer);   // 62.5 Hz, a different grid from the hardware vblank
     InterlockedIncrement(&wddm->VSyncTicks);
@@ -3327,6 +3346,13 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     data.CrtcVsync.VidPnTargetId = wddm->VSyncTargetId;
     if (!WddmReadCompletedPrimary(device, wddm, &data.CrtcVsync.PhysicalAddress, NULL)) return;
     data.CrtcVsync.PhysicalAdapterMask = 0;     // not in a link, so Flags.ValidPhysicalAdapterMask stays 0 too
+    {
+        const LONG64 stamp = InterlockedCompareExchange64(&g_FlipStamp, 0, 0);
+        if (stamp != 0 && data.CrtcVsync.PhysicalAddress.QuadPart == InterlockedCompareExchange64(&g_FlipAddress, 0, 0) &&
+            InterlockedCompareExchange64(&g_FlipStamp, 0, stamp) == stamp)
+            LatAdd(&g_LatFlipCount, &g_LatFlipTotalUs, &g_LatFlipMaxUs,
+                   (LONG)(((LONG64)KeQueryInterruptTime() - stamp) / 10));
+    }
     InterlockedIncrement(&wddm->VSyncReports);
     // C50: a CRTC_VSYNC report is a DxgkCbNotifyInterrupt call too, and it owes the same pairing. This one is made
     // from the timer's own DPC, with no WddmDpc behind it, so WddmReport queues the dxgkrnl DPC that pairs it.
@@ -10533,6 +10559,17 @@ void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
              "latency max %ld ms", copies, avgUs, maxUs, presents - presentsBefore, (presents - presentsBefore) / 10,
              InterlockedExchange(&g_LvpFlipQueueMaxMs, 0));
     presentsBefore = presents;
+    {
+        const LONG fc = InterlockedExchange(&g_LatFenceCount, 0), flc = InterlockedExchange(&g_LatFlipCount, 0),
+                   vc = InterlockedExchange(&g_VsyncCount, 0);
+        const LONG64 ft = InterlockedExchange64(&g_LatFenceTotalUs, 0), flt = InterlockedExchange64(&g_LatFlipTotalUs, 0),
+                     vt = InterlockedExchange64(&g_VsyncTotalUs, 0);
+        GuardLog("liverpool: latency in 10 s: fence %ld (avg %ld us, max %ld us), flip->vsync report %ld (avg %ld us, "
+                 "max %ld us), vsync ticks %ld (avg %ld us, max %ld us)",
+                 fc, fc ? (LONG)(ft / fc) : 0, InterlockedExchange(&g_LatFenceMaxUs, 0),
+                 flc, flc ? (LONG)(flt / flc) : 0, InterlockedExchange(&g_LatFlipMaxUs, 0),
+                 vc, vc ? (LONG)(vt / vc) : 0, InterlockedExchange(&g_VsyncMaxUs, 0));
+    }
     GuardLog("liverpool: flips: svpa %ld (dirql %ld) changed %ld, vsync armed %u on %u ticks %ld reports %ld, owed %u "
              "primary 0x%llX, ctxless %ld, copies %ld (%ld ms max) skips %ld",
              wddm->Calls[WddmDdiSetVidPnSourceAddress], wddm->FlipsAboveDispatch, wddm->Flips, (UINT)wddm->VSyncArmed,
@@ -12430,6 +12467,8 @@ static void WddmFlipPublish(_Inout_ BC250_WDDM* Wddm, _In_ const DXGKARG_SETVIDP
                             ULONGLONG Bytes, ULONG PlaneFormat)
 {
     InterlockedExchange64(&Wddm->PrimaryAddress.QuadPart, Args->PrimaryAddress.QuadPart);
+    InterlockedExchange64(&g_FlipAddress, Args->PrimaryAddress.QuadPart);
+    InterlockedExchange64(&g_FlipStamp, (LONG64)KeQueryInterruptTime());
     Wddm->PrimarySegment = Args->PrimarySegment;
     Wddm->PrimaryPitch = Pitch;
     Wddm->PrimaryBytes = Bytes;
