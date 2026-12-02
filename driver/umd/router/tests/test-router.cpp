@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Host tests of bc250d3d_router.dll (desktop route and AppRouter application policy), of the registered hosted UMD
-// bc250d3d_zink.dll and of the router in front of the DXVK shell amdgpu_wddm_d3d11.dll, without a device.
+// bc250d3d_radeonsi.dll and of the router in front of the DXVK shell amdgpu_wddm_d3d11.dll, without a device.
 //
 //   test-router.exe run <layout> <out>        every scenario, each in a fresh child process
 //   test-router.exe child <scenario> <layout> one scenario (used by run)
@@ -2684,13 +2684,13 @@ static void Child(const std::string &s)
                      L".log").c_str());
     }
 
-    // Router with doubles. The router lives in <layout>\router next to a double named bc250d3d_zink.dll.
+    // Router with doubles. The router lives in <layout>\router next to a double named bc250d3d_radeonsi.dll.
     if (s == "route-not-client") {
         RouterBase(false); Switches(true, true); OverrideHklm();
         HMODULE r = LoadAt(L"router\\bc250d3d_router.dll");
         Opened o = Open(r, "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "hosted UMD loaded for a non-client");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "hosted UMD loaded for a non-client");
         o = Open(r, "OpenAdapter10");
         CHECK(o.hr == S_OK && o.tag == CpuTag10, "OpenAdapter10 hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
     } else if (s == "route-client-hosted") {
@@ -2717,7 +2717,7 @@ static void Child(const std::string &s)
         RouterBase(true); Switches(true, true); SetDw(RouterKey, L"DwmForceCpu", 1); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "hosted UMD loaded despite the kill switch");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "hosted UMD loaded despite the kill switch");
     } else if (s == "route-kill-switch-wrong-type") {
         RouterBase(true); Switches(true, true); SetSz(RouterKey, L"DwmForceCpu", L"0"); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
@@ -2740,7 +2740,7 @@ static void Child(const std::string &s)
         RouterBase(true); Switches(true, false); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "hosted UMD loaded with a switch off");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "hosted UMD loaded with a switch off");
     } else if (s == "route-switches-absent") {
         RouterBase(true); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
@@ -2759,7 +2759,7 @@ static void Child(const std::string &s)
         RouterBase(true); Switches(true, true); Latched(0x300); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "hosted UMD loaded with the switches latched closed");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "hosted UMD loaded with the switches latched closed");
     } else if (s == "route-latched-partial") {
         RouterBase(true); Switches(true, true); Latched(0x301); OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
@@ -2791,17 +2791,17 @@ static void Child(const std::string &s)
         CHECK(log.find("route=cpu reason=hosted fallback=1 hosted_hr=80004005 hr=00000000") != std::string::npos, "route log: %s", log.c_str());
     } else if (s == "route-hosted-missing") {
         RouterBase(true); Switches(true, true);
-        SetSz(RouterKey, HostedUmdPathName, Layout + L"\\absent\\bc250d3d_zink.dll");
+        SetSz(RouterKey, HostedUmdPathName, Layout + L"\\absent\\bc250d3d_radeonsi.dll");
         OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
     } else if (s == "route-hosted-relative") {
         RouterBase(true); Switches(true, true);
-        SetSz(RouterKey, HostedUmdPathName, L"bc250d3d_zink.dll");
+        SetSz(RouterKey, HostedUmdPathName, L"bc250d3d_radeonsi.dll");
         OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
         CHECK(o.hr == S_OK && o.tag == CpuTag102, "hr=%08lx tag=%llu", o.hr, (unsigned long long)o.tag);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "relative HostedUmdPath fell back to the default");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "relative HostedUmdPath fell back to the default");
     } else if (s == "route-other-bitness-paths") {
         // The other bitness's UMD paths name the failing double: the router must not read them (BD-064).
         RouterBase(false); Switches(true, true);
@@ -2916,7 +2916,7 @@ static void Child(const std::string &s)
         // BD-167: only a lab-flavour hosted UMD reads the trial environment (BC250_D3D_ZINK_LUID, BC250_UMD_DIAG,
         // BC250_UMD_DIAG_DIR). A release one must behave as with those variables unset. The flavour is told as the
         // release gate tells it: the variable's name is in the lab DLL and absent from the release one.
-        const bool envRead = Has(ReadAll(Layout + L"\\" + dir + L"\\bc250d3d_zink.dll"), "BC250_D3D_ZINK_LUID");
+        const bool envRead = Has(ReadAll(Layout + L"\\" + dir + L"\\bc250d3d_radeonsi.dll"), "BC250_D3D_ZINK_LUID");
         printf("  hosted UMD flavour: %s\n", envRead ? "lab" : "release");
         if (s == "umd-no-trailer" || s == "umd-env-luid-fallback") QueryMode = Query::NoTrailer;
         if (s == "umd-callback-fails") QueryMode = Query::Fail;
@@ -2924,7 +2924,7 @@ static void Child(const std::string &s)
         if (s == "umd-zero-luid") QueryMode = Query::ZeroLuid;
         if (s == "umd-bad-reserved") QueryMode = Query::BadReserved;
         OverrideHklm();
-        HMODULE m = LoadAt(dir + L"\\bc250d3d_zink.dll");
+        HMODULE m = LoadAt(dir + L"\\bc250d3d_radeonsi.dll");
         Opened o = Open(m, s == "umd-openadapter10" ? "OpenAdapter10" : "OpenAdapter10_2");
         // Release: the LUID variable is not read, so a fallback without the trailer fails as umd-no-trailer does,
         // and a mismatched or invalid value no longer refuses the adapter's own identity.
@@ -2980,7 +2980,7 @@ static void Child(const std::string &s)
         }
     }
 
-    // Router in front of the real hosted UMD (<layout>\umd-router: router, real bc250d3d_zink.dll, placeholder ICD).
+    // Router in front of the real hosted UMD (<layout>\umd-router: router, real bc250d3d_radeonsi.dll, placeholder ICD).
     else if (s == "stack-hosted" || s == "stack-hosted-no-identity") {
         RouterBase(true); Switches(true, true);
         SetSz(RouterKey, L"RouteLogDirectory", Layout + L"\\routelogs");
@@ -2990,7 +2990,7 @@ static void Child(const std::string &s)
         Opened o = Open(r, "OpenAdapter10_2");
         std::string log = ReadAll(RouteLog(Layout + L"\\routelogs"));
         if (s == "stack-hosted") {
-            CHECK(o.hr == S_OK && Loaded(L"umd-router\\bc250d3d_zink.dll") && !Loaded(L"cpu\\bc250d3d.dll"), "hr=%08lx", o.hr);
+            CHECK(o.hr == S_OK && Loaded(L"umd-router\\bc250d3d_radeonsi.dll") && !Loaded(L"cpu\\bc250d3d.dll"), "hr=%08lx", o.hr);
             CHECK(o.funcs.pfnCloseAdapter && o.funcs.pfnCloseAdapter(o.adapter) == S_OK, "CloseAdapter");
             CHECK(log.find("route=hosted reason=hosted fallback=0") != std::string::npos, "route log: %s", log.c_str());
         } else {
@@ -3039,7 +3039,7 @@ static void Child(const std::string &s)
         OverrideHklm();
         const bool real = s == "front-stack";
         const std::wstring routerDll = real ? L"umd-router\\bc250d3d_router.dll" : L"router\\bc250d3d_router.dll";
-        const std::wstring hostedDll = real ? L"umd-router\\bc250d3d_zink.dll" : L"router\\bc250d3d_zink.dll";
+        const std::wstring hostedDll = real ? L"umd-router\\bc250d3d_radeonsi.dll" : L"router\\bc250d3d_radeonsi.dll";
         const bool entry10 = s == "front-d3d10-entry";
         Opened o = Open(LoadAt(routerDll), entry10 ? "OpenAdapter10" : "OpenAdapter10_2");
         const std::string log = ReadAll(RouteLog(Layout + L"\\routelogs"));
@@ -3578,7 +3578,7 @@ static void Child(const std::string &s)
         SetSz(RouterKey, CpuUmdPathName, Layout + L"\\cpu-real\\bc250d3d.dll");
         OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), "OpenAdapter10_2");
-        CHECK(o.hr == S_OK && Loaded(L"cpu-real\\bc250d3d.dll") && !Loaded(L"router\\bc250d3d_zink.dll"), "hr=%08lx", o.hr);
+        CHECK(o.hr == S_OK && Loaded(L"cpu-real\\bc250d3d.dll") && !Loaded(L"router\\bc250d3d_radeonsi.dll"), "hr=%08lx", o.hr);
         CHECK(o.funcs.pfnCreateDevice && o.funcs.pfnCloseAdapter && o.funcs.pfnGetCaps, "CPU UMD adapter table incomplete");
         if (o.funcs.pfnCloseAdapter) CHECK(o.funcs.pfnCloseAdapter(o.adapter) == S_OK, "CloseAdapter");
     }
@@ -3733,7 +3733,7 @@ static void Child(const std::string &s)
         OverrideHklm();
         Opened o = Open(LoadAt(L"router\\bc250d3d_router.dll"), entry);
         CHECK(o.hr == S_OK && o.tag == expect, "hr=%08lx tag=%llu expected %llu", o.hr, (unsigned long long)o.tag, (unsigned long long)expect);
-        CHECK(!Loaded(L"router\\bc250d3d_zink.dll"), "hosted UMD loaded for an application");
+        CHECK(!Loaded(L"router\\bc250d3d_radeonsi.dll"), "hosted UMD loaded for an application");
         if (expect == AppTag102) CHECK(!Loaded(L"cpu\\bc250d3d.dll"), "CPU UMD loaded on the application GPU route");
         if (expect != AppTag102)
             CHECK(!Loaded(L"app\\amdgpu_wddm_d3d11.dll"), "application GPU UMD loaded on a CPU decision");

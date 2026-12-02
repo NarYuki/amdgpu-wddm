@@ -12,7 +12,8 @@
 //                                    reads no UMD path and loads the CPU UMD beside this router
 //                                    (32-bit router: CpuUmdPathWow, default bc250d3d.dll next to this DLL)
 //     HostedUmdPath       REG_SZ     test loader only, as CpuUmdPath; the shipped router loads the hosted UMD
-//                                    bc250d3d_zink.dll next to this DLL (32-bit router: HostedUmdPathWow)
+//                                    AMDGPU_HOSTED_UMD_FILE next to this DLL: x64 bc250d3d_radeonsi.dll (ps4),
+//                                    32-bit bc250d3d_zink32.dll (HostedUmdPathWow)
 //     DwmForceCpu         REG_DWORD  kill switch: any value other than 0 (or any other type) sends every hosted
 //                                    (PS4: 2 = dwm.exe gets no UMD at all, E_NOTIMPL; HostedClients keep the hosted UMD)
 //                                    client to the CPU UMD; absent = 0
