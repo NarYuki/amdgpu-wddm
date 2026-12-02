@@ -68,6 +68,7 @@ void WddmLiverpoolPictureDump(_Inout_ BC250_DEVICE* Device);
 void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG Restarts);   // TDR guard: the 2nd restart disarms
 void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device);     // flips, VSync and flip copies, every 10 s
 extern volatile LONG g_LiverpoolVramLimitMb;                 // liverpool_hw.c: registry Ps4GpuVramLimitMB
+extern volatile LONG g_LiverpoolPageFlip;                    // liverpool_hw.c: registry Ps4GpuPageFlip (absent: 1)
 extern volatile LONG g_LiverpoolPerfLog;                     // liverpool_hw.c: registry Ps4GpuPerfLog
 void WddmLiverpoolVBlank(_In_ BC250_DEVICE* Device);        // wddm.c: a V_UPDATE of the display, from LiverpoolDpc
 
@@ -109,6 +110,11 @@ NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) P
 BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value);
 BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);
 // A VRAM-to-VRAM copy of MC addresses on SDMA1, waited for (PASSIVE_LEVEL). FALSE: not done, copy by CPU.
+BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc);
+void LiverpoolFlipToFirmware(_Inout_ BC250_DEVICE* Device);
+BOOLEAN LiverpoolFlipPending(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc);
+ULONGLONG LiverpoolFlipScanned(void);
+LONG LiverpoolFlipCount(void);
 BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes);
 BOOLEAN LiverpoolRectCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONG SourcePitch, ULONGLONG DestinationMc,
                           ULONG DestinationPitch, ULONG RowBytes, ULONG Rows);

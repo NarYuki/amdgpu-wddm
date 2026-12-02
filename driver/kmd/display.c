@@ -1883,8 +1883,11 @@ static NTSTATUS SetVisibilityCore(_In_ const HANDLE hAdapter, _In_ const DXGKARG
         status=DcnSetSourceVisibility(device,Visibility->Visible);
         ConnectorOperationRelease(device);
     }
-    else if (!Visibility->Visible && device->Framebuffer != NULL)
+    else if (!Visibility->Visible && device->Framebuffer != NULL) {
+        // Liverpool with a page flip in effect: the black picture is the firmware's surface, so the CRTC goes back to it.
+        if (device->Liverpool) LiverpoolFlipToFirmware(device);
         RtlZeroMemory(device->Framebuffer, device->FramebufferLength); // legacy no-MMIO display-only fallback
+    }
     if (NT_SUCCESS(status))
     {
         device->SourceVisible = Visibility->Visible;
@@ -2265,7 +2268,8 @@ NTSTATUS Bc250SystemDisplayEnable(_In_ const PVOID MiniportDeviceContext, _In_ c
     // BD-179: the system display is a distinct owner. A bugcheck during StartDevice
     // must be able to show its validated handoff surface without an OS TRUE.
     InterlockedExchange(&device->StartVisibilityPending,0);
-    // Liverpool: the firmware surface never stopped being the scan-out, so there is nothing to restore.
+    // Liverpool: one register to restore when a page flip moved the scan-out off the firmware surface.
+    if (device->Liverpool) LiverpoolFlipToFirmware(device);
     if (!device->Liverpool) {
     DcnCursorOffQuiet(device);      // no pointer over the bugcheck screen
     // The serialized restore entry stays as on main: this callback is one of the OS's

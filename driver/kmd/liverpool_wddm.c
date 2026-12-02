@@ -317,6 +317,91 @@ static BOOLEAN LvpFrameCopyBatch(_In_ LVP_HW* hw, _Inout_ ULONG* packet, ULONG n
     return TRUE;
 }
 
+// ---- page flip (DCE 8, CRTC 0) -------------------------------------------------------------------------------------
+//
+// What Linux's dce_v8_0_page_flip does, less the pitch: the surface address registers are double buffered, the write
+// of the low half arms the update and the display takes it in its next vertical blank (GRPH_FLIP_CONTROL 0), which is
+// also when V_UPDATE interrupts. No copy, no tearing, nothing to wait for. Callable at any IRQL (dxgmms2 flips at
+// DIRQL; the bugcheck path restores at HIGH_LEVEL): no lock. The high half is the same for all of VRAM on this
+// console, so in practice a flip is the one write of the low half.
+static volatile LONG64 g_LvpScanCard;       // MC address the CRTC was last told to scan out; 0: the firmware's surface
+static volatile LONG g_LvpFlipFirmwareSaved, g_LvpFlipHighWritten = -1, g_LvpFlipCount, g_LvpFlipRefused, g_LvpFlipStuck;
+static ULONG g_LvpFlipFirmwareLow, g_LvpFlipFirmwareHigh;
+
+static void LvpFlipWrite(_In_ LVP_HW* Hw, ULONG High, ULONG Low)
+{
+    if (InterlockedExchange(&g_LvpFlipHighWritten, (LONG)High) != (LONG)High)
+        LvpWrite(Hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH, High);
+    LvpWrite(Hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS, Low);
+    (void)LvpRead(Hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS);      // post the write
+}
+
+ULONGLONG LiverpoolFlipScanned(void)
+{
+    return (ULONGLONG)InterlockedCompareExchange64(&g_LvpScanCard, 0, 0);
+}
+
+// FALSE: not flipped (the caller shows the surface by the copy into the firmware's surface instead).
+BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc)
+{
+    LVP_HW* hw = Hw(Device);
+
+    if (hw == NULL || hw->Mmio == NULL || !g_LiverpoolPageFlip || CardMc == 0 || (CardMc & 0xFFFull) != 0 ||
+        (CardMc >> 40) != 0)
+        return FALSE;
+    if (InterlockedCompareExchange(&g_LvpFlipFirmwareSaved, 1, 0) == 0) {
+        const ULONG update = LvpRead(hw, LVP_mmGRPH_UPDATE);
+        g_LvpFlipFirmwareLow = LvpRead(hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS);
+        g_LvpFlipFirmwareHigh = LvpRead(hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH);
+        // A firmware that left the update lock on would never take a flip: stay with the copy.
+        if (update == 0xFFFFFFFFu || (update & LVP_GRPH_UPDATE_LOCK) != 0 || g_LvpFlipFirmwareLow == 0xFFFFFFFFu) {
+            InterlockedExchange(&g_LvpFlipRefused, 1);
+            GuardLog("liverpool: page flip: REFUSED, GRPH_UPDATE 0x%08X surface 0x%02X%08X", update, g_LvpFlipFirmwareHigh,
+                     g_LvpFlipFirmwareLow);
+        } else {
+            LvpWrite(hw, LVP_mmGRPH_FLIP_CONTROL, 0);           // taken in the vertical blank, not at a horizontal retrace
+            GuardLog("liverpool: page flip: on, firmware surface 0x%02X%08X, GRPH_UPDATE 0x%08X", g_LvpFlipFirmwareHigh,
+                     g_LvpFlipFirmwareLow, update);
+        }
+    }
+    if (g_LvpFlipRefused) return FALSE;
+    if ((ULONGLONG)InterlockedExchange64(&g_LvpScanCard, (LONG64)CardMc) != CardMc) {
+        LvpFlipWrite(hw, (ULONG)(CardMc >> 32), (ULONG)CardMc);
+        InterlockedIncrement(&g_LvpFlipCount);
+    }
+    return TRUE;
+}
+
+// Back to the surface the firmware set up: before the primary's memory goes away, before this driver stops, before
+// the bugcheck screen is drawn. Any IRQL.
+void LiverpoolFlipToFirmware(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = Hw(Device);
+
+    if (hw == NULL || hw->Mmio == NULL || !g_LvpFlipFirmwareSaved || g_LvpFlipRefused) return;
+    if (InterlockedExchange64(&g_LvpScanCard, 0) == 0) return;
+    LvpFlipWrite(hw, g_LvpFlipFirmwareHigh, g_LvpFlipFirmwareLow);
+}
+
+// TRUE while the display has not yet taken the flip to CardMc (the VSync report of that surface waits a tick). A
+// flip that stays pending for 8 asks is reported as taken, and said once: the desktop must not stall on a bit.
+BOOLEAN LiverpoolFlipPending(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc)
+{
+    static volatile LONG asked;
+    LVP_HW* hw = Hw(Device);
+
+    if (hw == NULL || hw->Mmio == NULL || CardMc == 0 || LiverpoolFlipScanned() != CardMc) return FALSE;
+    if ((LvpRead(hw, LVP_mmGRPH_UPDATE) & LVP_GRPH_SURFACE_UPDATE_PENDING) == 0) {
+        InterlockedExchange(&asked, 0);
+        return FALSE;
+    }
+    if (InterlockedIncrement(&asked) < 8) return TRUE;
+    if (InterlockedExchange(&g_LvpFlipStuck, 1) == 0) GuardLog("liverpool: page flip: SURFACE_UPDATE_PENDING does not clear");
+    return FALSE;
+}
+
+LONG LiverpoolFlipCount(void) { return g_LvpFlipCount; }
+
 BOOLEAN LiverpoolFrameCopy(_Inout_ BC250_DEVICE* Device, ULONGLONG SourceMc, ULONGLONG DestinationMc, ULONG Bytes)
 {
     LVP_HW* hw = Hw(Device);

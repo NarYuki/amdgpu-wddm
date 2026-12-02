@@ -3290,6 +3290,7 @@ static BOOLEAN WddmReadCompletedPrimary(_In_ BC250_DEVICE* Device, _In_ BC250_WD
     if (generation & 1) return FALSE;
     address = InterlockedCompareExchange64(&Wddm->PrimaryAddress.QuadPart, 0, 0);
     if (Device->VidPnFlipEnabled && DcnFlipPending(Device, (ULONGLONG)address)) return FALSE;
+    if (Device->Liverpool && LiverpoolFlipPending(Device, (ULONGLONG)address)) return FALSE;
     programmedSequence=(ULONG)InterlockedCompareExchange(&Wddm->PrimaryProgrammedSequence,0,0);
     if (InterlockedCompareExchange(&Wddm->PrimarySequence, 0, 0) != generation) return FALSE;
     Address->QuadPart = address;
@@ -3317,6 +3318,7 @@ static KDEFERRED_ROUTINE WddmVSyncDpcRoutine;
 static KDEFERRED_ROUTINE WddmVSyncDpcTick;
 static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm);   // flip by copy (Liverpool)
 static void WddmLiverpoolFlipCopyDrain(void);
+static void WddmLiverpoolFlipProgram(_Inout_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm);  // the page flip (Liverpool)
 static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
     BC250_DEVICE* device = (BC250_DEVICE*)Context;
@@ -5244,7 +5246,7 @@ void WddmStop(_Inout_ BC250_DEVICE* Device)
     InterlockedExchangePointer(&Device->Wddm, NULL);
     KeFlushQueuedDpcs();                // join readers admitted before detach, even while IH remains enabled
     // Liverpool: the VSync DPC that kicks the flip copy is joined; the copy it may have queued ends before the free.
-    if (Device->Liverpool) WddmLiverpoolFlipCopyDrain();
+    if (Device->Liverpool) { LiverpoolFlipToFirmware(Device); WddmLiverpoolFlipCopyDrain(); }
     // OS level-three exclusion has stopped flip DDIs and our DPCs are joined.
     // Restore the reserved POST surface before VidMm/object release can retire
     // the buffer DCN was scanning. Keep failure distinct from StopDevice success.
@@ -10358,7 +10360,9 @@ static void WddmPresentBlitOwned(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXG
             const ULONG offset = (ULONG)top * dstPitch, bytes = (ULONG)(bottom - top) * dstPitch;
             BOOLEAN ok = (ULONGLONG)offset + bytes <= alloc->Size && (ULONGLONG)offset + bytes <= dstLength &&
                          LiverpoolFrameCopy(device, first - vram + mc + offset, destinationFirst - vram + mc + offset, bytes);
-            if (ok && destinationPrimary && !WddmRedFirst(alloc->Format) && post->Pitch == dstPitch &&
+            // The firmware's surface mirrors the primary only while the CRTC is on it (no page flip).
+            if (ok && destinationPrimary && LiverpoolFlipScanned() != 0) { }
+            else if (ok && destinationPrimary && !WddmRedFirst(alloc->Format) && post->Pitch == dstPitch &&
                 (ULONGLONG)post->PhysicAddress.QuadPart >= vram && bottom <= (LONG)post->Height)
                 ok = LiverpoolFrameCopy(device, first - vram + mc + offset,
                                         (ULONGLONG)post->PhysicAddress.QuadPart - vram + mc + offset, bytes);
@@ -10570,6 +10574,8 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
 
     if (wddm == NULL || WddmStopping(wddm) || framebuffer == NULL || post->Width == 0 || post->Height == 0) goto out;
     card = InterlockedCompareExchange64(&wddm->PrimaryAddress.QuadPart, 0, 0);
+    // The CRTC scans this surface out itself (page flip): nothing to copy, only the start's confirmation to keep.
+    if (card != 0 && LiverpoolFlipScanned() == (ULONGLONG)card) { LiverpoolPresented(device); goto out; }
     pitch = wddm->PrimaryPitch != 0 ? wddm->PrimaryPitch : post->Pitch;
     swap = wddm->PrimaryPlaneFormat == BC250_PLANE_FORMAT_ABGR8888;
     if (wddm->PrimaryPlaneFormat > BC250_PLANE_FORMAT_ABGR8888 || pitch < post->Width * 4u ||
@@ -10618,6 +10624,25 @@ out:
     InterlockedExchange(&g_LvpFlipCopyBusy, 0);
 }
 
+// From WddmFlipPublish, any IRQL (DIRQL inside dxgmms2's synchronized flip): the published primary becomes the
+// scan-out by a page flip when it has the firmware surface's layout (pitch, byte order, inside VRAM); any other
+// surface is shown by the copy, with the CRTC back on the firmware's surface.
+static void WddmLiverpoolFlipProgram(_Inout_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm)
+{
+    const DXGK_DISPLAY_INFORMATION* post = Device->RuntimePostValid ? &Device->RuntimePost : &Device->Post;
+    const ULONGLONG card = (ULONGLONG)InterlockedCompareExchange64(&Wddm->PrimaryAddress.QuadPart, 0, 0);
+    const ULONG pitch = Wddm->PrimaryPitch != 0 ? Wddm->PrimaryPitch : post->Pitch;
+    const ULONGLONG bytes = (ULONGLONG)pitch * post->Height;
+    ULONGLONG physical = 0;
+
+    if (card != 0 && post->Width != 0 && Wddm->PrimaryPlaneFormat < BC250_PLANE_FORMAT_ABGR8888 && pitch == post->Pitch &&
+        DcnTranslateCardAddress(card, Device->VramMcBase, (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramLength, &physical) &&
+        bytes <= Device->VramLength && physical - (ULONGLONG)Device->VramPhysical.QuadPart <= Device->VramLength - bytes &&
+        LiverpoolFlipTo(Device, card))
+        return;
+    LiverpoolFlipToFirmware(Device);
+}
+
 // From the software VSync DPC (DISPATCH_LEVEL), full table on Liverpool only.
 static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wddm)
 {
@@ -10625,8 +10650,12 @@ static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wd
     const LONGLONG card = InterlockedCompareExchange64(&Wddm->PrimaryAddress.QuadPart, 0, 0);
     const ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&g_LvpFlipCopyStamp, 0, 0);
 
-    if (!Device->Liverpool || !Device->FullWddm || card == 0) return;
-    if (card == InterlockedCompareExchange64(&g_LvpFlipCopyLast, 0, 0) && now - last < LVP_FLIP_COPY_REFRESH_MS * 10000ull)
+    if (!Device->Liverpool || !Device->FullWddm) return;
+    // The primary went away (WddmPrimaryInvalidate has no device to say it with): the firmware's surface again.
+    if (card == 0) { LiverpoolFlipToFirmware(Device); return; }
+    if (LiverpoolFlipScanned() == (ULONGLONG)card) {
+        if (now - last < 10000000ull) return;           // flipped: the worker only confirms the start, once a second
+    } else if (card == InterlockedCompareExchange64(&g_LvpFlipCopyLast, 0, 0) && now - last < LVP_FLIP_COPY_REFRESH_MS * 10000ull)
         return;
     if (InterlockedCompareExchange(&g_LvpFlipCopyBusy, 1, 0) != 0) return;
     InterlockedExchange64(&g_LvpFlipCopyStamp, (LONG64)now);
@@ -12578,8 +12607,8 @@ static UINT WddmFlipNode(_In_ const DXGKARG_SETVIDPNSOURCEADDRESS* Args)
 }
 
 // The request published as Desired (section 7.2): the address, the segment, the pitch, the bytes and the format.
-static void WddmFlipPublish(_Inout_ BC250_WDDM* Wddm, _In_ const DXGKARG_SETVIDPNSOURCEADDRESS* Args, ULONG Pitch,
-                            ULONGLONG Bytes, ULONG PlaneFormat)
+static void WddmFlipPublish(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM* Wddm,
+                            _In_ const DXGKARG_SETVIDPNSOURCEADDRESS* Args, ULONG Pitch, ULONGLONG Bytes, ULONG PlaneFormat)
 {
     InterlockedExchange64(&Wddm->PrimaryAddress.QuadPart, Args->PrimaryAddress.QuadPart);
     InterlockedExchange64(&g_FlipAddress, Args->PrimaryAddress.QuadPart);
@@ -12589,6 +12618,7 @@ static void WddmFlipPublish(_Inout_ BC250_WDDM* Wddm, _In_ const DXGKARG_SETVIDP
     Wddm->PrimaryPitch = Pitch;
     Wddm->PrimaryBytes = Bytes;
     Wddm->PrimaryPlaneFormat = PlaneFormat;
+    if (Device->Liverpool && Device->FullWddm) WddmLiverpoolFlipProgram(Device, Wddm);
 }
 
 // The flip transaction, inside L: at DIRQL from dxgmms2's own synchronized call, or inside the low entry's section.
@@ -12739,7 +12769,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
         }
         // Gate-closed software reporting keeps its existing Desired route.
         InterlockedExchange64(&wddm->ScanoutObject, (LONG64)(scanoutObject ? scanoutObject->Serial : 0ull));
-        WddmFlipPublish(wddm, args, pitch, bytes, planeFormat);
+        WddmFlipPublish(device, wddm, args, pitch, bytes, planeFormat);
         wddm->PrimaryNeedsRestore = TRUE;
         wddm->WriterDeposit = TRUE;
         wddm->DepositSequence++;
@@ -12758,7 +12788,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
     if (!device->VidPnFlipEnabled)
     {
         // The flip gate is closed (EnableVidPnFlip): publish only. The software timer reports Desired.
-        WddmFlipPublish(wddm, args, pitch, bytes, planeFormat);
+        WddmFlipPublish(device, wddm, args, pitch, bytes, planeFormat);
         wddm->PrimaryNeedsRestore = FALSE;
         wddm->DesiredOwed = immediate ? FALSE : TRUE;
         if (changed) { InterlockedIncrement(&wddm->Flips); InterlockedExchange64(&wddm->ScanoutObject, 0); }
@@ -12833,7 +12863,7 @@ static BOOLEAN WddmFlipTransaction(_In_ PVOID Context)
             // measured, the vertical blank included).
             if (!changed) InterlockedIncrement(&wddm->ImmediatePromotions);
             if (planeFormat < BC250_PLANE_FORMATS) InterlockedIncrement(&wddm->ScanoutFlipsByFormat[planeFormat]);
-            WddmFlipPublish(wddm, args, pitch, bytes, planeFormat);
+            WddmFlipPublish(device, wddm, args, pitch, bytes, planeFormat);
             wddm->PrimaryNeedsRestore = FALSE;
             InterlockedExchange(&wddm->PrimaryProgrammedSequence, (LONG)(generation + 2u));
             if (changed) InterlockedIncrement(&wddm->Flips);

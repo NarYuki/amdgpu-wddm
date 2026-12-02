@@ -599,6 +599,7 @@ NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
     // Stage 2 first: upstream's WddmStop drains the paging node and frees the table's state, then the paging node
     // itself goes. The engines of stage 1 next, halted in the reverse of their start, then the display's own state.
     // The display registers are not part of any of it.
+    LiverpoolFlipToFirmware(Device);    // the page flip's one register goes back before the primary's memory does
     if (Device->Wddm != NULL) WddmStop(Device);
     if (Device->Gfx != NULL) GfxLiverpoolStop(Device);
     Device->FullWddm = FALSE;

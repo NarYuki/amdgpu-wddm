@@ -26,11 +26,21 @@ typedef unsigned int LVP_U32;
 // clock generators, DMIF, the DCE blocks themselves, the second DCE bank - and the registers that say where VRAM
 // is (FB_LOCATION, FB_OFFSET, CONFIG_MEMSIZE). The system aperture and the AGP window are not among them: level 2
 // programs both as gmc_v7_0_mc_program does, which leaves VRAM, and the scan-out in it, where it is.
+#define LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS       0x1A04u     // dce_8_0_d.h, CRTC 0
+#define LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH  0x1A07u
+#define LVP_mmGRPH_UPDATE                        0x1A11u     // read only here
+#define LVP_mmGRPH_FLIP_CONTROL                  0x1A12u
+#define LVP_GRPH_SURFACE_UPDATE_PENDING          0x00000004u
+#define LVP_GRPH_UPDATE_LOCK                     0x00010000u
 static __inline int LvpWriteAllowed(LVP_U32 Reg)
 {
     if (Reg <= 0x017Fu) return 0;                       // MM_INDEX, VGA, DCCG, pixel clocks
     if (Reg >= 0x02F0u && Reg <= 0x036Fu) return 0;     // DMIF
     if (Reg >= 0x03E0u && Reg <= 0x03FFu) return 0;     // display clock gating
+    // The page flip of CRTC 0 (dce_v8_0_page_flip): where the primary surface is and when the change is taken. Not
+    // GRPH_PITCH, not GRPH_CONTROL: a surface that needs either is shown by the copy instead.
+    if (Reg == LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS || Reg == LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH ||
+        Reg == LVP_mmGRPH_FLIP_CONTROL) return 1;
     if (Reg >= 0x1600u && Reg <= 0x1FFFu) return 0;     // DCE: PLL, audio, DCP, GRPH, LB, SCL, CRTC, FMT, DIG, AUX
     if (Reg >= 0x4000u && Reg <= 0x4FFFu) return 0;     // DCE, second bank
     if (Reg == LVP_mmMC_VM_FB_LOCATION || Reg == LVP_mmMC_VM_FB_OFFSET) return 0;
