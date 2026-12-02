@@ -299,6 +299,11 @@ static ULONG g_Presents;
 static BOOLEAN g_Confirmed;
 static BOOLEAN g_PictureWanted;
 static ULONG g_PictureDumps;
+// On demand (test only): a change of the raw state value Ps4GpuPictureNow (any non-zero number; a test
+// increments it) dumps the picture at the next present. Polled at most every 2 s, at PASSIVE_LEVEL. A value left
+// from an earlier start differs from the 0 seen so far, so it dumps once more after the next start.
+static ULONGLONG g_PictureNowPolled;
+static ULONG g_PictureNowSeen;
 
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
 {
@@ -312,6 +317,15 @@ void LiverpoolPresented(_Inout_ BC250_DEVICE* Device)
         const ULONGLONG since = KeQueryInterruptTime() - g_FirstPresent;
         if ((g_PictureDumps == 0 && since > 200000000ull) || (g_PictureDumps == 1 && since > 900000000ull)) {
             g_PictureDumps++;
+            WddmLiverpoolPictureDump(Device);
+        }
+    }
+    if (Device->FullWddm && KeQueryInterruptTime() - g_PictureNowPolled > 20000000ull) {
+        ULONG value = 0;
+        g_PictureNowPolled = KeQueryInterruptTime();
+        if (NT_SUCCESS(DriverStateRawNumber(L"Ps4GpuPictureNow", &value)) && value != 0 && value != g_PictureNowSeen) {
+            g_PictureNowSeen = value;
+            GuardLog("liverpool: picture on demand (Ps4GpuPictureNow %lu)", value);
             WddmLiverpoolPictureDump(Device);
         }
     }
