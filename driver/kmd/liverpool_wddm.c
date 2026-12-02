@@ -205,7 +205,7 @@ void LiverpoolFullReport(_Inout_ BC250_DEVICE* Device)
     const ULONGLONG now = KeQueryInterruptTime();
     ULONG fence = 0;
 
-    if (hw == NULL || !hw->PagingStarted) return;
+    if (hw == NULL || !hw->PagingStarted || !g_LiverpoolPerfLog) return;
     if (last != 0 && now - last < 300000000ull) return;
     last = now;
     if (hw->PagingFence.Va != NULL) fence = ((volatile ULONG*)hw->PagingFence.Va)[4 * 2];     // BC250_PAGING_FENCE_SLOT 4

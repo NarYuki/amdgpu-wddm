@@ -10643,7 +10643,7 @@ void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
     const ULONGLONG now = KeQueryInterruptTime();
     static LONG presentsBefore;
     LONG copies = 0, avgUs = 0, maxUs = 0, presents;
-    if (wddm == NULL || (last != 0 && now - last < 100000000ull)) return;
+    if (wddm == NULL || !g_LiverpoolPerfLog || (last != 0 && now - last < 100000000ull)) return;
     last = now;
     LiverpoolFrameCopyStats(&copies, &avgUs, &maxUs);
     presents = wddm->Calls[WddmDdiPresent];
