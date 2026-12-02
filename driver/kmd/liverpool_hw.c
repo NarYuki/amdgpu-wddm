@@ -161,6 +161,7 @@ BOOLEAN LvpRingSubmit(_In_ LVP_HW* Hw, _Inout_ LVP_RING* Ring, _In_reads_(Count)
     return TRUE;
 }
 
+volatile LONG g_LiverpoolVramLimitMb;   // Ps4GpuVramLimitMB (driver key): variable-memory test limit of the local segment
 volatile LONG g_LiverpoolPerfLog;       // Ps4GpuPerfLog: the periodic counter lines (LiverpoolFullReport, WddmLiverpoolFlipReport)
 
 // ---- the registry ------------------------------------------------------------------------------------------------
@@ -417,6 +418,9 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
             // from the DPC, and held the VSync tick back by four frames every 10 s (2026-12-02).
             ULONG perf = 0;
             InterlockedExchange(&g_LiverpoolPerfLog, NT_SUCCESS(ReadValue(key, L"Ps4GpuPerfLog", &perf)) && perf != 0);
+            // Ps4GpuVramLimitMB: the local memory segment ends there (wddm.c g_VramLimitBytes). 0 or absent: all of it.
+            perf = 0;
+            InterlockedExchange(&g_LiverpoolVramLimitMb, NT_SUCCESS(ReadValue(key, L"Ps4GpuVramLimitMB", &perf)) ? (LONG)perf : 0);
         }
         if (NT_SUCCESS(ReadValue(key, L"Ps4GpuInjectGfxHang", &inject))) {
             DeleteValue(key, L"Ps4GpuInjectGfxHang");

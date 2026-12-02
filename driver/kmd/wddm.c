@@ -4520,7 +4520,7 @@ BOOLEAN WddmPrimaryProgrammed(_In_ const BC250_DEVICE* Device, _Out_ ULONG* Sequ
 
 // ---- start, stop, DPC ------------------------------------------------------------------------------------------
 
-// ps4 (variable memory): VramLimitMegabytes of the Parameters key, latched at the adapter start. Non-zero and below
+// ps4 (variable memory): Ps4GpuVramLimitMB of the driver key (liverpool_hw.c), latched at the adapter start. Non-zero and below
 // the carve-out, the local segment ends there, as if the loader had carved that much (vram.txt 256/512/1024):
 // what the desktop and the UMDs do with a small local segment and the shared pool can then be measured without
 // a cold boot through Orbis. The memory above the limit is simply not offered. 0 (absent) is the whole carve-out.
@@ -4872,10 +4872,10 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
     wddm->VSyncLast = KeQueryPerformanceCounter(&wddm->VSyncFrequency);
     {
         // 64 MiB is the least that holds the firmware framebuffer, the page tables and a few primaries.
-        const ULONG mb=GuardReadSetting(L"VramLimitMegabytes",0);
+        const ULONG mb=Device->Liverpool?(ULONG)g_LiverpoolVramLimitMb:0;       // the driver key's Ps4GpuVramLimitMB
         g_VramLimitBytes=(mb>=64u && mb<=4096u)?(ULONGLONG)mb*1024ull*1024ull:0;
         if (mb!=0)
-            GuardLog("wddm: VramLimitMegabytes %lu: the local segment ends at %llu MiB of the %llu MiB carve-out%s",mb,
+            GuardLog("wddm: Ps4GpuVramLimitMB %lu: the local segment ends at %llu MiB of the %llu MiB carve-out%s",mb,
                      g_VramLimitBytes/(1024ull*1024ull),Device->VramLength/(1024ull*1024ull),
                      g_VramLimitBytes?"":" (ignored: 64..4096)");
     }
