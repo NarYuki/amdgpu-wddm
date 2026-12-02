@@ -3341,12 +3341,9 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     InterlockedIncrement(&wddm->VSyncTicks);
     // Liverpool: the published primary goes to the firmware scan-out by a CPU copy (WddmLiverpoolFlipKick).
     if (device->Liverpool) WddmLiverpoolFlipKick(device, wddm);
-    // ControlInterrupt has not asked for CRTC_VSYNC. ps4: a flip that is still waiting for its report gets it
-    // anyway. dxgkrnl switches the VSync interrupt off on an idle desktop and does not always switch it on before
-    // the next flip; without a report that flip retired only on dxgkrnl's own timeout, and DWM, which waits for
-    // the previous flip before composing, ran at a few frames per second with the GPU and the CPU idle.
-    if (!wddm->VSyncEnabled && (!device->Liverpool || InterlockedCompareExchange64(&g_FlipStamp, 0, 0) == 0)) return;
-    if (!wddm->VSyncEnabled) InterlockedIncrement(&g_FlipsReportedDisabled);
+    // ControlInterrupt has not asked for CRTC_VSYNC. (06242407 reported pending flips here even then: the full
+    // table lost its picture and DWM its device. Reverted; the counters stay.)
+    if (!wddm->VSyncEnabled) return;
 
     RtlZeroMemory(&data, sizeof(data));
     data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
