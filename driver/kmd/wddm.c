@@ -2073,6 +2073,9 @@ static void WddmGfxHeadLocked(BC250_WDDM* Wddm)
 // the VSync report that names it, and the software VSync interval. All in us.
 static volatile LONG g_LatFenceCount, g_LatFenceMaxUs, g_LatFlipCount, g_LatFlipMaxUs, g_VsyncCount, g_VsyncMaxUs;
 static volatile LONG64 g_LatFenceTotalUs, g_LatFlipTotalUs, g_VsyncTotalUs, g_FlipStamp, g_FlipAddress, g_VsyncLast;
+// Flips per window: published (SetVidPnSourceAddress), reported (a CRTC_VSYNC naming it), superseded (a newer flip
+// published before the report), and reported while dxgkrnl had VSync interrupts switched off.
+static volatile LONG g_FlipsPublished, g_FlipsReported, g_FlipsSuperseded, g_FlipsReportedDisabled;
 static void LatAdd(volatile LONG* Count, volatile LONG64* Total, volatile LONG* Max, LONG Us)
 {
     InterlockedIncrement(Count);
@@ -3338,8 +3341,12 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     InterlockedIncrement(&wddm->VSyncTicks);
     // Liverpool: the published primary goes to the firmware scan-out by a CPU copy (WddmLiverpoolFlipKick).
     if (device->Liverpool) WddmLiverpoolFlipKick(device, wddm);
-    // ControlInterrupt has not asked for CRTC_VSYNC.
-    if (!wddm->VSyncEnabled) return;
+    // ControlInterrupt has not asked for CRTC_VSYNC. ps4: a flip that is still waiting for its report gets it
+    // anyway. dxgkrnl switches the VSync interrupt off on an idle desktop and does not always switch it on before
+    // the next flip; without a report that flip retired only on dxgkrnl's own timeout, and DWM, which waits for
+    // the previous flip before composing, ran at a few frames per second with the GPU and the CPU idle.
+    if (!wddm->VSyncEnabled && (!device->Liverpool || InterlockedCompareExchange64(&g_FlipStamp, 0, 0) == 0)) return;
+    if (!wddm->VSyncEnabled) InterlockedIncrement(&g_FlipsReportedDisabled);
 
     RtlZeroMemory(&data, sizeof(data));
     data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -3349,9 +3356,11 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     {
         const LONG64 stamp = InterlockedCompareExchange64(&g_FlipStamp, 0, 0);
         if (stamp != 0 && data.CrtcVsync.PhysicalAddress.QuadPart == InterlockedCompareExchange64(&g_FlipAddress, 0, 0) &&
-            InterlockedCompareExchange64(&g_FlipStamp, 0, stamp) == stamp)
+            InterlockedCompareExchange64(&g_FlipStamp, 0, stamp) == stamp) {
             LatAdd(&g_LatFlipCount, &g_LatFlipTotalUs, &g_LatFlipMaxUs,
                    (LONG)(((LONG64)KeQueryInterruptTime() - stamp) / 10));
+            InterlockedIncrement(&g_FlipsReported);
+        }
     }
     InterlockedIncrement(&wddm->VSyncReports);
     // C50: a CRTC_VSYNC report is a DxgkCbNotifyInterrupt call too, and it owes the same pairing. This one is made
@@ -10594,6 +10603,11 @@ void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
                  fc, fc ? (LONG)(ft / fc) : 0, InterlockedExchange(&g_LatFenceMaxUs, 0),
                  flc, flc ? (LONG)(flt / flc) : 0, InterlockedExchange(&g_LatFlipMaxUs, 0),
                  vc, vc ? (LONG)(vt / vc) : 0, InterlockedExchange(&g_VsyncMaxUs, 0));
+        GuardLog("liverpool: flips in 10 s: published %ld, reported %ld (of them while VSync was off %ld), "
+                 "superseded before their report %ld, vsync %s",
+                 InterlockedExchange(&g_FlipsPublished, 0), InterlockedExchange(&g_FlipsReported, 0),
+                 InterlockedExchange(&g_FlipsReportedDisabled, 0), InterlockedExchange(&g_FlipsSuperseded, 0),
+                 wddm->VSyncEnabled ? "on" : "off");
     }
     GuardLog("liverpool: flips: svpa %ld (dirql %ld) changed %ld, vsync armed %u on %u ticks %ld reports %ld, owed %u "
              "primary 0x%llX, ctxless %ld, copies %ld (%ld ms max) skips %ld",
@@ -12493,7 +12507,8 @@ static void WddmFlipPublish(_Inout_ BC250_WDDM* Wddm, _In_ const DXGKARG_SETVIDP
 {
     InterlockedExchange64(&Wddm->PrimaryAddress.QuadPart, Args->PrimaryAddress.QuadPart);
     InterlockedExchange64(&g_FlipAddress, Args->PrimaryAddress.QuadPart);
-    InterlockedExchange64(&g_FlipStamp, (LONG64)KeQueryInterruptTime());
+    if (InterlockedExchange64(&g_FlipStamp, (LONG64)KeQueryInterruptTime()) != 0) InterlockedIncrement(&g_FlipsSuperseded);
+    InterlockedIncrement(&g_FlipsPublished);
     Wddm->PrimarySegment = Args->PrimarySegment;
     Wddm->PrimaryPitch = Pitch;
     Wddm->PrimaryBytes = Bytes;
