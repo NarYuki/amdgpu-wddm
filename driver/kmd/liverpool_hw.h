@@ -104,6 +104,7 @@ typedef struct _LVP_HW {
     volatile LONG IhEnabled;
     BOOLEAN IhProgrammed;
     volatile LONG IhInterrupts, IhDpcs, IhEntries, IhEop, IhSdmaTrap, IhOther, IhOverflows;
+    volatile LONG IhVUpdate;            // V_UPDATE entries (source 7, CRTC 1) since the DPC last took them: the vertical blank
     volatile LONG IhLastSource;
     // Per source id below 64, where the display controller's sources are: how many entries, and the last one's data
     // word. The firmware leaves display interrupts of CRTC 0 enabled; they arrive here and are counted, no more.

@@ -572,6 +572,9 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
         WddmGpuFence(Device);
         LiverpoolFullReport(Device);
         WddmLiverpoolFlipReport(Device);
+        // The display's own vertical blank (V_UPDATE entries the drain counted): the VSync tick runs on it, and the
+        // 16 ms timer only when it stays away. Before WddmDpc, so that the report is paired in this pass.
+        if (InterlockedExchange(&hw->IhVUpdate, 0) != 0) WddmLiverpoolVBlank(Device);
         // The pairing every DxgkCbNotifyInterrupt owes (Bc250DpcRoutine ends with the same call). Without it the
         // software VSync's reports, which queue this DPC through WddmReport, reached dxgkrnl's scheduler only when
         // a fence completion ran the report DPC: ETW showed five VSync DPCs handled in one batch every 78 ms, DWM

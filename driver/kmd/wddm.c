@@ -3365,12 +3365,44 @@ static void WddmVSyncDpcTick(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PV
     if (WddmReport(device, &data, FALSE)) WddmPairingReport(wddm, TRUE);
 }
 
+// ps4: the tick's two sources. The display's V_UPDATE interrupt (60.00 Hz, the moment the scan-out is in its vertical
+// blank) is the real one: LiverpoolDpc calls WddmLiverpoolVBlank for it. The 16 ms timer (62.5 Hz, in no relation to
+// the scan-out: flip copies tore and DWM's frames beat against the refresh) only ticks while no V_UPDATE came for
+// LVP_VBLANK_STALE_100NS. One tick at a time: the two sources run on different DPCs.
+#define LVP_VBLANK_STALE_100NS 1000000ll            // 100 ms
+static volatile LONG64 g_LvpVBlankLast;             // interrupt time of the last V_UPDATE
+static volatile LONG g_LvpTickBusy, g_LvpVBlankTicks, g_LvpTimerTicks;
+
 // Progress record around the tick, outside it so that none of its early returns can skip the exit (hang.c).
 static void WddmVSyncDpcRoutine(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
 {
+    const BC250_DEVICE* device = (const BC250_DEVICE*)Context;
+    if (device != NULL && device->Liverpool) {
+        const LONG64 last = InterlockedCompareExchange64(&g_LvpVBlankLast, 0, 0);
+        if (last != 0 && (LONG64)KeQueryInterruptTime() - last < LVP_VBLANK_STALE_100NS) return;
+        if (InterlockedCompareExchange(&g_LvpTickBusy, 1, 0) != 0) return;
+        InterlockedIncrement(&g_LvpTimerTicks);
+        ProgressEnter(ProgressSiteVSyncDpc);
+        WddmVSyncDpcTick(Dpc, Context, Arg1, Arg2);
+        ProgressExit(ProgressSiteVSyncDpc, 0);
+        InterlockedExchange(&g_LvpTickBusy, 0);
+        return;
+    }
     ProgressEnter(ProgressSiteVSyncDpc);
     WddmVSyncDpcTick(Dpc, Context, Arg1, Arg2);
     ProgressExit(ProgressSiteVSyncDpc, 0);
+}
+
+// DISPATCH_LEVEL, from the device's DPC (LiverpoolDpc), full table only.
+void WddmLiverpoolVBlank(_In_ BC250_DEVICE* Device)
+{
+    BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
+    InterlockedExchange64(&g_LvpVBlankLast, (LONG64)KeQueryInterruptTime());
+    if (wddm == NULL || !Device->FullWddm || !wddm->VSyncArmed) return;     // as the timer: only while a source is visible
+    if (InterlockedCompareExchange(&g_LvpTickBusy, 1, 0) != 0) return;
+    InterlockedIncrement(&g_LvpVBlankTicks);
+    WddmVSyncDpcTick(NULL, Device, NULL, NULL);
+    InterlockedExchange(&g_LvpTickBusy, 0);
 }
 
 // On while a source is visible, off otherwise. No hardware is touched either way with Device->VidPnFlipEnabled
@@ -10585,7 +10617,9 @@ static void WddmLiverpoolFlipKick(_In_ BC250_DEVICE* Device, _In_ BC250_WDDM* Wd
 #pragma warning(suppress: 4996)     // ExQueueWorkItem: no device object of our own to give IoQueueWorkItem
     ExInitializeWorkItem(&g_LvpFlipCopyItem, WddmLiverpoolFlipCopyWork, Device);
 #pragma warning(suppress: 4996)
-    ExQueueWorkItem(&g_LvpFlipCopyItem, DelayedWorkQueue);
+    // HyperCritical: the copy has to start inside the vertical blank this tick stands for (it then stays ahead of the
+    // scan-out); the delayed queue's threads waited behind applications for up to 133 ms.
+    ExQueueWorkItem(&g_LvpFlipCopyItem, HyperCriticalWorkQueue);
 }
 
 // PASSIVE_LEVEL, from WddmStop: no copy may run past the stop. Bounded.
@@ -10613,6 +10647,8 @@ void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device)
     last = now;
     LiverpoolFrameCopyStats(&copies, &avgUs, &maxUs);
     presents = wddm->Calls[WddmDdiPresent];
+    GuardLog("liverpool: vsync source in 10 s: %ld V_UPDATE ticks, %ld timer ticks", InterlockedExchange(&g_LvpVBlankTicks, 0),
+             InterlockedExchange(&g_LvpTimerTicks, 0));
     GuardLog("liverpool: frame copies in 10 s: %ld (avg %ld us, max %ld us), presents %ld (%ld/s), flip-by-copy queue "
              "latency max %ld ms", copies, avgUs, maxUs, presents - presentsBefore, (presents - presentsBefore) / 10,
              InterlockedExchange(&g_LvpFlipQueueMaxMs, 0));

@@ -241,6 +241,7 @@
 // ---- interrupt sources (cik_ih.c ring entries; gfx_v7_0.c and cik_sdma.c source ids) -----------------------------
 #define LVP_IH_SRC_CP_EOP                               181
 #define LVP_IH_SRC_SDMA_TRAP                            224
+#define LVP_IH_SRC_D1_V_UPDATE                          7       // ivsrcid: VISLANDS30_IV_SRCID_D1_V_UPDATE_INT (read only here)
 
 // ---- PM4 (cikd.h) ----------------------------------------------------------------------------------------------
 #define LVP_PACKET3_NOP                                 0x10
