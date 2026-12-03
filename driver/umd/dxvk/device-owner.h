@@ -26,6 +26,8 @@ public:
     ID3D11DeviceContext4 *context() const { return context_; } // borrowed
     IBc250DxvkDevice *engine() const { return session_.engine(); } // borrowed
     IBc250DxvkDevice4 *engine4() const { return engine4_; } // borrowed
+    // ps4: the hosted Vulkan instance (the video decoder records its own copies on the engine's queue).
+    const BC250_DXVK_VULKAN_INSTANCE &vulkan_instance() const { return instance_.info(); }
     // policy_flags: the adapter's resolved BC250_HOST_POLICY_* for the hosted instance.
     HRESULT initialize(const D3D10DDIARG_CREATEDEVICE &args, UINT64 luid,
         PFN_vkGetInstanceProcAddr get, const BC250_DXVK_ENGINE_FUNCS &funcs,

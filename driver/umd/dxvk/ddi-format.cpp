@@ -87,6 +87,9 @@ void APIENTRY format(D3D10DDI_HDEVICE h,DXGI_FORMAT value,UINT *out) {
         if (FAILED(hr)) { report_ddi_error(owner,hr,DdiErrorClass::check_fail_or_invalid_arg); return; }
         *out=constrain_format_support(value,convert_format_support(support,extra.OutFormatSupport2))|
              video_format_support_bits_masked(value,support);
+        // ps4: NV12 is the output of the UVD decoder (umd/shell/src/ddi-uvd.cpp); the runtime creates a decoder only
+        // for an output format with this bit.
+        if (value==DXGI_FORMAT_NV12 && *out) *out|=D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
     },DdiErrorClass::check_fail_or_invalid_arg);
 }
 void APIENTRY samples(D3D10DDI_HDEVICE h,DXGI_FORMAT value,UINT count,UINT *out) {

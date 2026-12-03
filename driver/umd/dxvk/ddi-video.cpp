@@ -2,6 +2,9 @@
 #include "ddi-video.h"
 #include "ddi-resource.h"
 #include "ddi-status-note.h"
+#include "ddi-entry.h"
+#include "device-owner.h"
+#include "ddi-uvd.h"
 #include <cstddef>
 #include <cstring>
 #include <vector>
@@ -195,54 +198,86 @@ void note_space(const char *entry,D3DDDI_COLOR_SPACE_TYPE space) {
 }
 std::atomic_uint video_subobject_notes{8};
 
-// ---- The decoder: none. The answers say so before any create.
-void APIENTRY decoder_profile_count(D3D10DDI_HDEVICE,UINT *count) { if (count) *count=0; }
-void APIENTRY decoder_profile(D3D10DDI_HDEVICE,UINT,GUID *profile) { if (profile) *profile=GUID{}; }
-void APIENTRY check_decoder_format(D3D10DDI_HDEVICE,const GUID *,DXGI_FORMAT,BOOL *supported) { if (supported) *supported=FALSE; }
-void APIENTRY decoder_config_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT *count) { if (count) *count=0; }
-void APIENTRY decoder_config(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT,D3D11_1DDI_VIDEO_DECODER_CONFIG *config) {
-    if (config) *config=D3D11_1DDI_VIDEO_DECODER_CONFIG{};
+// ---- The decoder: PS4 Liverpool's UVD block, H.264 (ps4gpu umd/shell/src/ddi-uvd.cpp).
+void APIENTRY decoder_profile_count(D3D10DDI_HDEVICE,UINT *count) { if (count) *count=uvd::profile_count(); }
+void APIENTRY decoder_profile(D3D10DDI_HDEVICE,UINT index,GUID *profile) { uvd::profile(index,profile); }
+void APIENTRY check_decoder_format(D3D10DDI_HDEVICE,const GUID *guid,DXGI_FORMAT format,BOOL *supported) {
+    if (supported) *supported=uvd::format_supported(guid,format);
 }
-void APIENTRY decoder_buffer_type_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT *count) { if (count) *count=0; }
-void APIENTRY decoder_buffer_info(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT,D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info) {
-    if (info) *info=D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO{};
+void APIENTRY decoder_config_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT *count) {
+    if (count) *count=uvd::config_count(desc);
 }
-SIZE_T APIENTRY decoder_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *) { return sizeof(void *); }
-HRESULT APIENTRY decoder_create(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *,D3D11_1DDI_HDECODE,D3D11_1DDI_HRTDECODE) {
-    return ddi_status_note("CreateVideoDecoder",refusal("CreateVideoDecoder"),DdiInputs("profiles=0"));
+void APIENTRY decoder_config(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT index,D3D11_1DDI_VIDEO_DECODER_CONFIG *config) {
+    uvd::config(desc,index,config);
 }
-void APIENTRY decoder_destroy(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE) {}
+void APIENTRY decoder_buffer_type_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT *count) {
+    if (count) *count=uvd::buffer_type_count(desc);
+}
+void APIENTRY decoder_buffer_info(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT index,D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info) {
+    uvd::buffer_info(desc,index,info);
+}
+SIZE_T APIENTRY decoder_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *) { return uvd::object_size(); }
+HRESULT APIENTRY decoder_create(D3D10DDI_HDEVICE h,const D3D11_1DDIARG_CREATEVIDEODECODER *args,D3D11_1DDI_HDECODE decode,D3D11_1DDI_HRTDECODE) {
+    return video_entry(h,"CreateVideoDecoder",E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::create_decoder(owner,args,decode.pDrvPrivate);
+    });
+}
+void APIENTRY decoder_destroy(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode) {
+    auto *storage=static_cast<DdiDeviceHandle *>(h.pDrvPrivate);
+    if (!storage || !storage->owner) return;
+    RuntimeDomain::Scope scope(storage->owner->runtime().domain);
+    uvd::destroy_decoder(*storage->owner,decode.pDrvPrivate);
+}
 HRESULT APIENTRY decoder_extension(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDIARG_VIDEODECODEREXTENSION *) {
-    return ddi_status_note("VideoDecoderExtension",refusal("VideoDecoderExtension"),DdiInputs("profiles=0"));
+    return ddi_status_note("VideoDecoderExtension",refusal("VideoDecoderExtension"),DdiInputs("extensions=0"));
 }
-HRESULT APIENTRY decoder_begin(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *) {
-    return ddi_status_note("VideoDecoderBeginFrame",refusal("VideoDecoderBeginFrame"),DdiInputs("profiles=0"));
+HRESULT APIENTRY decoder_begin(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode,const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *begin) {
+    if (!begin) return ddi_status_note("VideoDecoderBeginFrame",E_INVALIDARG);
+    return video_entry(h,"VideoDecoderBeginFrame",E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::begin_frame(owner,decode.pDrvPrivate,begin->hOutputView.pDrvPrivate);
+    });
 }
-void APIENTRY decoder_end(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE) {}
-HRESULT APIENTRY decoder_submit(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,UINT,const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *) {
-    return ddi_status_note("VideoDecoderSubmitBuffers",refusal("VideoDecoderSubmitBuffers"),DdiInputs("profiles=0"));
+void APIENTRY decoder_end(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode) {
+    video_entry(h,"VideoDecoderEndFrame",E_FAIL,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::end_frame(owner,decode.pDrvPrivate);
+    });
 }
-HRESULT APIENTRY decoder_submit1(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,UINT,const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *) {
-    return ddi_status_note("VideoDecoderSubmitBuffers1",refusal("VideoDecoderSubmitBuffers1"),DdiInputs("profiles=0"));
+HRESULT APIENTRY decoder_submit(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode,UINT count,const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffers) {
+    if (!buffers || !count) return ddi_status_note("VideoDecoderSubmitBuffers",E_INVALIDARG);
+    std::vector<uvd::Buffer> b(count);
+    for (UINT i=0;i<count;++i) b[i]={buffers[i].hResource,UINT(buffers[i].BufferType),buffers[i].DataOffset,buffers[i].DataSize};
+    return video_entry(h,"VideoDecoderSubmitBuffers",E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::submit(owner,decode.pDrvPrivate,count,b.data());
+    });
+}
+HRESULT APIENTRY decoder_submit1(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode,UINT count,const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *buffers) {
+    if (!buffers || !count) return ddi_status_note("VideoDecoderSubmitBuffers1",E_INVALIDARG);
+    std::vector<uvd::Buffer> b(count);
+    for (UINT i=0;i<count;++i) b[i]={buffers[i].hResource,UINT(buffers[i].BufferType),buffers[i].DataOffset,buffers[i].DataSize};
+    return video_entry(h,"VideoDecoderSubmitBuffers1",E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::submit(owner,decode.pDrvPrivate,count,b.data());
+    });
 }
 HRESULT APIENTRY decoder_handle(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,HANDLE *handle) {
     if (handle) *handle=nullptr;
-    return ddi_status_note("VideoDecoderGetHandle",refusal("VideoDecoderGetHandle"),DdiInputs("profiles=0"));
+    return ddi_status_note("VideoDecoderGetHandle",refusal("VideoDecoderGetHandle"),DdiInputs("handles=0"));
 }
 HRESULT APIENTRY decoder_enable_downsampling(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,D3DDDI_COLOR_SPACE_TYPE,
     const D3D11_1DDI_VIDEO_DECODER_DESC *,D3DDDI_COLOR_SPACE_TYPE,UINT) {
-    return ddi_status_note("VideoDecoderEnableDownsampling",refusal("VideoDecoderEnableDownsampling"),DdiInputs("profiles=0"));
+    return ddi_status_note("VideoDecoderEnableDownsampling",refusal("VideoDecoderEnableDownsampling"),DdiInputs("downsampling=0"));
 }
 HRESULT APIENTRY decoder_update_downsampling(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDI_VIDEO_DECODER_DESC *,
     D3DDDI_COLOR_SPACE_TYPE) {
-    return ddi_status_note("VideoDecoderUpdateDownsampling",refusal("VideoDecoderUpdateDownsampling"),DdiInputs("profiles=0"));
+    return ddi_status_note("VideoDecoderUpdateDownsampling",refusal("VideoDecoderUpdateDownsampling"),DdiInputs("downsampling=0"));
 }
-SIZE_T APIENTRY decoder_view_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *) { return sizeof(void *); }
-HRESULT APIENTRY decoder_view_create(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *,
-    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW,D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW) {
-    return ddi_status_note("CreateVideoDecoderOutputView",refusal("CreateVideoDecoderOutputView"),DdiInputs("profiles=0"));
+SIZE_T APIENTRY decoder_view_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *) { return uvd::object_size(); }
+HRESULT APIENTRY decoder_view_create(D3D10DDI_HDEVICE h,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *args,
+    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW view,D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW) {
+    return video_entry(h,"CreateVideoDecoderOutputView",E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &) {
+        return uvd::create_view(owner,args,view.pDrvPrivate);
+    });
 }
-void APIENTRY decoder_view_destroy(D3D10DDI_HDEVICE,D3D11_1DDI_HVIDEODECODEROUTPUTVIEW) {}
+void APIENTRY decoder_view_destroy(D3D10DDI_HDEVICE,D3D11_1DDI_HVIDEODECODEROUTPUTVIEW view) { uvd::destroy_view(view.pDrvPrivate); }
 // The capability queries of WDDM 2.0 are all decoder queries (downsampling, decoder caps, histogram). The answer is
 // the empty one: zero bytes of every kind.
 void APIENTRY query_video_capabilities(D3D10DDI_HDEVICE,D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY,UINT size,VOID *data) {
