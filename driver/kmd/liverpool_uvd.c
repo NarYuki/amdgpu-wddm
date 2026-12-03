@@ -403,7 +403,20 @@ static void Emit3(LVP_UVD* U, ULONGLONG Addr, ULONG Cmd)
     RingPut(U, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(U, Cmd << 1);
 }
 
-NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
+#define UVD_PROCESS_VMID 15u     // Liverpool runs applications at VMID 1 only (liverpool_wddm.c); 15 is the decoder's
+
+// VMID of every UVD memory client except the VCPU cache and the ring/IB fetch (those stay in GART, VMID 0):
+// the VMID nibbles of ixUVD_LMI_VMID_INTERNAL (24 bits), INTERNAL2 (32) and INTERNAL3 (16), as linux-psx sets them.
+static void UvdClientsVmid(LVP_HW* Hw, ULONG Vmid)
+{
+    const ULONG n = Vmid & 0xFu;
+    const ULONG all = n * 0x11111111u;
+    CtxWrite(Hw, ixUVD_LMI_VMID_INTERNAL, (CtxRead(Hw, ixUVD_LMI_VMID_INTERNAL) & 0xFF000000u) | (all & 0x00FFFFFFu));
+    CtxWrite(Hw, ixUVD_LMI_VMID_INTERNAL2, all);
+    CtxWrite(Hw, ixUVD_LMI_VMID_INTERNAL3, (CtxRead(Hw, ixUVD_LMI_VMID_INTERNAL3) & 0xFFFF0000u) | (all & 0xFFFFu));
+}
+
+NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
 {
     LVP_UVD* u = &g_Uvd;
     LVP_HW* hw;
@@ -412,6 +425,10 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
     ULONG i, page, n, seq;
     NTSTATUS status = STATUS_SUCCESS;
     LARGE_INTEGER t0, t1, freq;
+    const BOOLEAN processVm = (Job->Flags & LVP_UVD_JOB_PROCESS_VM) != 0;
+    PMDL fenceMdl = NULL;
+    volatile ULONG* fence;
+    ULONGLONG fenceGpu;
 
     if (Job->Version != LVP_UVD_JOB_VERSION || Job->BufferCount > LVP_UVD_MAX_BUFFERS ||
         Job->CommandCount > LVP_UVD_MAX_COMMANDS)
@@ -422,12 +439,46 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         if (c->Buffer >= Job->BufferCount || c->Offset >= Job->Buffer[c->Buffer].Bytes || c->Cmd > 0xFFFFu)
             return STATUS_INVALID_PARAMETER;
     }
+    if (processVm && (ContextRoot == 0 || (ContextRoot & 0xFFFull) || Job->FenceVa == 0 || (Job->FenceVa & 3) ||
+                      Job->FenceCpu == 0 || (Job->FenceCpu & 3)))
+        return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(mdl, sizeof(mdl));
     ExAcquireFastMutex(&g_UvdLock);
     hw = g_UvdHw;
     if (hw == NULL || !u->Running) { ExReleaseFastMutex(&g_UvdLock); return STATUS_DEVICE_NOT_READY; }
     page = 0;
-    for (i = 0; i < Job->BufferCount && NT_SUCCESS(status); i++) {
+    fence = (volatile ULONG*)u->Fence.Va;
+    fenceGpu = u->Fence.Gpu;
+    if (processVm) {
+        // The fence dword of the caller, locked for the poll and seen through a system mapping.
+        fenceMdl = IoAllocateMdl((PVOID)(ULONG_PTR)Job->FenceCpu, sizeof(ULONG), FALSE, FALSE, NULL);
+        if (fenceMdl == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
+        else {
+            __try {
+                MmProbeAndLockPages(fenceMdl, UserMode, IoModifyAccess);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                IoFreeMdl(fenceMdl); fenceMdl = NULL;
+                status = STATUS_ACCESS_VIOLATION;
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            PUCHAR sys = (PUCHAR)MmGetSystemAddressForMdlSafe(fenceMdl, NormalPagePriority | MdlMappingNoExecute);
+            if (sys == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
+            else fence = (volatile ULONG*)sys;     // the MDL starts at FenceCpu: its system address includes the byte offset
+        }
+        fenceGpu = Job->FenceVa;
+        for (i = 0; i < Job->BufferCount && NT_SUCCESS(status); i++) {
+            if (Job->Buffer[i].Address == 0 || Job->Buffer[i].Bytes == 0) status = STATUS_INVALID_PARAMETER;
+            base[i] = Job->Buffer[i].Address;
+        }
+        if (NT_SUCCESS(status)) {
+            // VMID 15 takes the caller's root (the previous job at it has retired: jobs here are synchronous)
+            LvpVmSetPageTable(hw, UVD_PROCESS_VMID, ContextRoot);
+            LvpGartFlush(hw, UVD_PROCESS_VMID);
+            UvdClientsVmid(hw, UVD_PROCESS_VMID);
+        }
+    }
+    for (i = 0; !processVm && i < Job->BufferCount && NT_SUCCESS(status); i++) {
         const ULONGLONG va = Job->Buffer[i].Address;
         const ULONG bytes = Job->Buffer[i].Bytes;
         PPFN_NUMBER pfn;
@@ -487,8 +538,8 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         // uvd_v5_0_ring_emit_fence, without the trap unless asked (a decode never finished with the commands in the ring and
         // the trap after the fence; through an IB and without the trap, as linux-psx submits, it does)
         RingPut(u, UVD_PACKET0(UVD_CONTEXT_ID)); RingPut(u, seq);
-        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, (ULONG)u->Fence.Gpu);
-        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, (ULONG)(u->Fence.Gpu >> 32) & 0xFFu);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, (ULONG)fenceGpu);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, (ULONG)(fenceGpu >> 32) & 0xFFu);
         RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 0);
         if (Job->Flags & LVP_UVD_JOB_TRAP) {
             RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
@@ -498,12 +549,12 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         RingCommit(hw, u);
         t0 = KeQueryPerformanceCounter(&freq);
         for (;;) {
-            if (*(volatile ULONG*)u->Fence.Va == seq) break;
+            if (*fence == seq) break;
             t1 = KeQueryPerformanceCounter(NULL);
             if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000 / (ULONGLONG)freq.QuadPart > (Job->TimeoutMs ? Job->TimeoutMs : 1000)) {
                 status = STATUS_IO_TIMEOUT;
                 GuardLog("liverpool: uvd: job %lu timed out: fence %lu RPTR %lu WPTR %lu STATUS 0x%08X", seq,
-                         *(volatile ULONG*)u->Fence.Va, LvpRead(hw, UVD_RBC_RB_RPTR), LvpRead(hw, UVD_RBC_RB_WPTR),
+                         *fence, LvpRead(hw, UVD_RBC_RB_RPTR), LvpRead(hw, UVD_RBC_RB_WPTR),
                          LvpRead(hw, UVD_STATUS));
                 GuardLog("liverpool: uvd: at the timeout: LMI_STATUS 0x%08X VMID_INTERNAL 0x%08X 0x%08X 0x%08X",
                          LvpRead(hw, UVD_LMI_STATUS), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL2),
@@ -524,7 +575,12 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         }
         t1 = KeQueryPerformanceCounter(NULL);
         Job->Microseconds = (ULONG)((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart);
-        Job->Fence = *(volatile ULONG*)u->Fence.Va;
+        Job->Fence = *fence;
+    }
+    if (processVm) UvdClientsVmid(hw, 0);
+    if (fenceMdl != NULL) {
+        if (fenceMdl->MdlFlags & MDL_PAGES_LOCKED) MmUnlockPages(fenceMdl);
+        IoFreeMdl(fenceMdl);
     }
     // back to the dummy page before the caller's pages are unlocked
     for (i = 0; i < page; i++) hw->GartTable[u->WindowPage + i] = LvpPte((ULONGLONG)hw->Dummy.Pa.QuadPart, 0);

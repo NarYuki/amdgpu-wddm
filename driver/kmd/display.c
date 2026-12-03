@@ -2,6 +2,7 @@
 // CPU copy into the firmware's framebuffer. No MMIO. Written against the documented display-only DDI.
 #include "bc250kmd.h"
 #include "liverpool_uvd_job.h"
+ULONGLONG WddmContextRoot(_In_opt_ HANDLE hContext);
 #include "bc250kmd_escape.h"
 #include "wave_snapshot.h"
 #include "hip_journal.h"
@@ -706,7 +707,7 @@ NTSTATUS Bc250Escape(_In_ const HANDLE hAdapter, _In_ const DXGKARG_ESCAPE* Esca
 
     if (device->Liverpool && Escape->PrivateDriverDataSize == sizeof(LVP_UVD_JOB) && data != NULL &&
         ((LVP_UVD_JOB*)data)->Magic == LVP_UVD_ESCAPE_MAGIC)
-        return LiverpoolUvdEscape((LVP_UVD_JOB*)data);
+        return LiverpoolUvdEscape((LVP_UVD_JOB*)data, WddmContextRoot(Escape->hContext));
     if (device->Liverpool) return STATUS_NOT_SUPPORTED;     // every escape is a BC-250 diagnostic or control
     if (Escape->PrivateDriverDataSize >= 8 && data != NULL && data->Magic == BC250_ESCAPE_MAGIC &&
         data->Command == BC250_HIP_JOURNAL_COMMAND)

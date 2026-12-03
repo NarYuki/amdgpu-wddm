@@ -1363,6 +1363,13 @@ static BC250_WDDM_OBJECT* WddmObject(_In_opt_ const HANDLE Handle, ULONG Magic)
     return (object != NULL && object->Magic == Magic) ? object : NULL;
 }
 
+// ps4: the root page table of a context, for the UVD job escape (liverpool_uvd.c runs a job at VMID 15 under it).
+ULONGLONG WddmContextRoot(_In_opt_ HANDLE hContext)
+{
+    BC250_WDDM_OBJECT* context = WddmObject(hContext, BC250_WDDM_MAGIC_CONTEXT);
+    return context != NULL ? context->RootPhysical : 0;
+}
+
 BC250_AMD_IDENTITY_PROCESS* WddmProcessIdentity(_In_opt_ HANDLE KmdProcess)
 {
     BC250_WDDM_OBJECT* object = WddmObject(KmdProcess, BC250_WDDM_MAGIC_PROCESS);
