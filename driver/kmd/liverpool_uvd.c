@@ -451,6 +451,8 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                          LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR),
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT));
+                for (i = 0; i < Job->BufferCount; i++)
+                    GuardLog("liverpool: uvd:   buffer %lu at GPU 0x%llX, %lu bytes", i, base[i], Job->Buffer[i].Bytes);
                 break;
             }
             if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 20000) KeStallExecutionProcessor(20);
