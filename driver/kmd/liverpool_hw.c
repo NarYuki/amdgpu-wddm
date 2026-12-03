@@ -26,6 +26,7 @@
 #include "bc250kmd.h"
 #include "state_kernel.h"
 #include "liverpool_hw.h"
+#include <intrin.h>
 
 #define LVP_VALUE_STAGE      L"Ps4GpuStage"
 #define LVP_VALUE_ARM        L"Ps4GpuStageArm"
@@ -40,6 +41,27 @@
 #define LVP_MMIO_MIN_BYTES   0x40000u       // GRBM_GFX_INDEX is at byte 0x30800
 
 // ---- BAR5 ------------------------------------------------------------------------------------------------------
+
+ULONG LvpRead(_In_ LVP_HW* Hw, ULONG Reg);
+
+// The video decoder (UVD), read only: is it still powered and clocked when Windows starts? Linux on the PS4 brings
+// UVD up only on top of the state Orbis left (it programs no UVD clock or power, cik.c cik_set_uvd_clocks), and only
+// on CPU revisions above 0x710F2F (amdgpu_vce_is_native). Reads only; nothing here changes the hardware.
+// Registers (uvd_5_0_d.h / oss_2_0_d.h dword indices): SRBM_STATUS 0x394 (bit 19 UVD busy), SRBM_SOFT_RESET 0x398
+// (bit 18 UVD), UVD_STATUS 0x3DAF, UVD_VCPU_CNTL 0x3D98 (bit 9 clock enable), UVD_SOFT_RESET 0x3DA0, UVD_LMI_STATUS
+// 0x3D67, UVD_RBC_RB_CNTL 0x3DA9, UVD_CGC_CTRL 0x3D2C, UVD_CGC_GATE 0x3D2A, UVD_MASTINT_EN 0x3D40, UVD_PGFSM_CONFIG 0x38C0.
+static void LvpUvdProbe(_In_ LVP_HW* Hw)
+{
+    int cpu[4];
+    __cpuid(cpu, 1);
+    GuardLog("liverpool: uvd probe: cpu rev 0x%08X (%s), SRBM_STATUS 0x%08X SRBM_SOFT_RESET 0x%08X STATUS 0x%08X "
+             "VCPU_CNTL 0x%08X SOFT_RESET 0x%08X LMI_STATUS 0x%08X RB_CNTL 0x%08X CGC_CTRL 0x%08X CGC_GATE 0x%08X "
+             "MASTINT_EN 0x%08X PGFSM 0x%08X",
+             (ULONG)cpu[0], ((ULONG)cpu[0] & 0xFFFFFF00u) == 0x710F00u && (ULONG)cpu[0] > 0x710F2Fu ? "native UVD" : "not native",
+             LvpRead(Hw, 0x394), LvpRead(Hw, 0x398), LvpRead(Hw, 0x3DAF), LvpRead(Hw, 0x3D98), LvpRead(Hw, 0x3DA0),
+             LvpRead(Hw, 0x3D67), LvpRead(Hw, 0x3DA9), LvpRead(Hw, 0x3D2C), LvpRead(Hw, 0x3D2A), LvpRead(Hw, 0x3D40),
+             LvpRead(Hw, 0x38C0));
+}
 
 ULONG LvpRead(_In_ LVP_HW* Hw, ULONG Reg)
 {
@@ -514,6 +536,7 @@ void LiverpoolStageRun(_Inout_ BC250_DEVICE* Device, PHYSICAL_ADDRESS Bar, ULONG
     }
     GuardLog("liverpool: stage: level %lu requested, BAR5 0x%llX mapped read/write, %lu bytes", hw->Level,
              (ULONGLONG)Bar.QuadPart, BarBytes);
+    LvpUvdProbe(hw);
     for (i = 0; i < RTL_NUMBER_OF(steps) && steps[i].Level <= hw->Level; i++) {
         GuardStartSubStep(NULL);
         status = steps[i].Run(hw);
