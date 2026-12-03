@@ -451,6 +451,12 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         KeMemoryBarrier();
         LvpGartFlush(hw, 0);
         seq = ++u->Seq;
+        if (seq <= 2 && (InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0) & 8)) {
+            GuardLog("liverpool: uvd: job %lu: CG_VCLK_CNTL 0x%08X STATUS 0x%08X", seq, SmcRead(hw, ixCG_VCLK_CNTL),
+                     SmcRead(hw, ixCG_VCLK_STATUS));
+            GuardLog("liverpool: uvd: job %lu: CG_DCLK_CNTL 0x%08X STATUS 0x%08X", seq, SmcRead(hw, ixCG_DCLK_CNTL),
+                     SmcRead(hw, ixCG_DCLK_STATUS));
+        }
         u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
         for (i = 0; i < Job->CommandCount; i++)
             if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
