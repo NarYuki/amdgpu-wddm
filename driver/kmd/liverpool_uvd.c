@@ -62,6 +62,9 @@ volatile LONG g_LiverpoolUvd = 0;   // Ps4GpuUvd 1: try the bring-up once at sta
 #define UVD_GPCOM_VCPU_DATA0            0x3BC4u
 #define UVD_GPCOM_VCPU_DATA1            0x3BC5u
 #define UVD_ENGINE_CNTL                 0x3BC6u
+#define UVD_LMI_RBC_IB_64BIT_BAR_LOW    0x3C67u
+#define UVD_LMI_RBC_IB_64BIT_BAR_HIGH   0x3C66u
+#define UVD_RBC_IB_SIZE                 0x3DA2u
 #define UVD_UDEC_ADDR_CONFIG            0x3BD3u
 #define UVD_UDEC_DB_ADDR_CONFIG         0x3BD4u
 #define UVD_UDEC_DBW_ADDR_CONFIG        0x3BD5u
@@ -458,15 +461,39 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                      SmcRead(hw, ixCG_DCLK_STATUS));
         }
         u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
-        for (i = 0; i < Job->CommandCount; i++)
-            if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
-            else Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
-        // uvd_v5_0_ring_emit_fence
+        if (Job->Flags & LVP_UVD_JOB_VIA_IB) {
+            // the commands in an indirect buffer (second half of the fence page), as amdgpu sends a UVD job
+            volatile ULONG* ib = (volatile ULONG*)((PUCHAR)u->Fence.Va + 0x800);
+            ULONG n2 = 0;
+            for (i = 0; i < Job->CommandCount; i++) {
+                if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { ib[n2++] = UVD_PACKET0(UVD_ENGINE_CNTL); ib[n2++] = 1; continue; }
+                {
+                    const ULONGLONG a = base[Job->Command[i].Buffer] + Job->Command[i].Offset;
+                    ib[n2++] = UVD_PACKET0(UVD_GPCOM_VCPU_DATA0); ib[n2++] = (ULONG)a;
+                    ib[n2++] = UVD_PACKET0(UVD_GPCOM_VCPU_DATA1); ib[n2++] = (ULONG)(a >> 32);
+                    ib[n2++] = UVD_PACKET0(UVD_GPCOM_VCPU_CMD);   ib[n2++] = Job->Command[i].Cmd << 1;
+                }
+            }
+            while (n2 & 15u) { ib[n2++] = UVD_PACKET0(UVD_NO_OP); ib[n2++] = 0; }
+            KeMemoryBarrier();
+            RingPut(u, UVD_PACKET0(UVD_LMI_RBC_IB_64BIT_BAR_LOW));  RingPut(u, (ULONG)(u->Fence.Gpu + 0x800));
+            RingPut(u, UVD_PACKET0(UVD_LMI_RBC_IB_64BIT_BAR_HIGH)); RingPut(u, (ULONG)((u->Fence.Gpu + 0x800) >> 32));
+            RingPut(u, UVD_PACKET0(UVD_RBC_IB_SIZE));                RingPut(u, n2);
+        } else {
+            for (i = 0; i < Job->CommandCount; i++)
+                if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
+                else Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
+        }
+        // uvd_v5_0_ring_emit_fence (the trap after it unless LVP_UVD_JOB_NO_TRAP)
         RingPut(u, UVD_PACKET0(UVD_CONTEXT_ID)); RingPut(u, seq);
-        Emit3(u, u->Fence.Gpu, 0);
-        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
-        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, 0);
-        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 2);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, (ULONG)u->Fence.Gpu);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, (ULONG)(u->Fence.Gpu >> 32) & 0xFFu);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 0);
+        if (!(Job->Flags & LVP_UVD_JOB_NO_TRAP)) {
+            RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
+            RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, 0);
+            RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 2);
+        }
         RingCommit(hw, u);
         t0 = KeQueryPerformanceCounter(&freq);
         for (;;) {
