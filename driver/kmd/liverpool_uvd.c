@@ -302,6 +302,9 @@ static void UvdRelease(LVP_HW* Hw, LVP_UVD* U)
 
 // At start, PASSIVE_LEVEL, after the GART is up. Ps4GpuUvd 1: bring UVD up, prove the ring and keep it running for
 // LiverpoolUvdEscape; 2: the old one-shot test (start, ring test, stop).
+BOOLEAN LiverpoolUvdNodeBusy(void);
+static volatile LONG g_UvdEscapeActive;
+
 void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
 {
     LVP_UVD* u = &g_Uvd;
@@ -382,6 +385,8 @@ void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
     UvdRelease(Hw, u);
 }
 
+BOOLEAN LiverpoolUvdRunning(void) { return g_UvdHw != NULL && g_Uvd.Running; }
+
 void LiverpoolUvdShutdown(_Inout_ LVP_HW* Hw)
 {
     if (g_UvdHw != Hw || !g_Uvd.Running) return;
@@ -453,6 +458,8 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
     ExAcquireFastMutex(&g_UvdLock);
     hw = g_UvdHw;
     if (hw == NULL || !u->Running) { ExReleaseFastMutex(&g_UvdLock); return STATUS_DEVICE_NOT_READY; }
+    if (LiverpoolUvdNodeBusy()) { ExReleaseFastMutex(&g_UvdLock); return STATUS_DEVICE_BUSY; }   // node 2 owns the ring
+    InterlockedExchange(&g_UvdEscapeActive, 1);        // node 2 kicks wait (LiverpoolUvdNodePoll starts them later)
     page = 0;
     fence = (volatile ULONG*)u->Fence.Va;
     fenceGpu = u->Fence.Gpu;
@@ -520,6 +527,7 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
         }
         u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
         LvpWrite(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS, LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS));
+        LvpWrite(hw, UVD_LMI_RBC_IB_VMID, 0);          // node 2 jobs fetch their IB at VMID 14
         if (!(Job->Flags & LVP_UVD_JOB_IN_RING)) {
             // the commands in an indirect buffer (second half of the fence page), as amdgpu sends a UVD job
             volatile ULONG* ib = (volatile ULONG*)((PUCHAR)u->Fence.Va + 0x800);
@@ -621,7 +629,150 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
         if (mdl[i]->MdlFlags & MDL_PAGES_LOCKED) MmUnlockPages(mdl[i]);
         IoFreeMdl(mdl[i]);
     }
+    InterlockedExchange(&g_UvdEscapeActive, 0);
     ExReleaseFastMutex(&g_UvdLock);
     Job->Status = (LONG)status;
     return STATUS_SUCCESS;
+}
+
+// ---- node 2: the video decode node (docs/uvd-video-node.md in ps4-uefi) --------------------------------------------
+// dxgkrnl schedules UVD like any engine: a context on node 2, its submissions reach SubmitCommandVirtual with the
+// DMA buffer at a GPU VA of the context's process. That buffer is the UVD IB the UMD wrote (GPCOM packets naming
+// process VAs, ENGINE_CNTL at the end). The ring runs one job at a time: VMID 14 takes the job's root, every UVD
+// client and the IB fetch use VMID 14, the trap after the IB raises IH source 124, and the DPC retires the job and
+// starts the next. One at a time because the root of VMID 14 is written by MMIO and must not change under a job.
+#define UVD_NODE_JOBS 64u
+
+typedef struct _UVD_NODE_JOB {
+    ULONGLONG Root, Va;
+    ULONG Dwords;
+    UINT Fence;
+} UVD_NODE_JOB;
+
+static KSPIN_LOCK g_UvdNodeLock;
+static volatile LONG g_UvdNodeLockReady;
+static UVD_NODE_JOB g_UvdNodeQueue[UVD_NODE_JOBS];
+static ULONG g_UvdNodeHead, g_UvdNodeTail;          // head: the job on the ring (when g_UvdNodeOnRing)
+static BOOLEAN g_UvdNodeOnRing;
+static LONG g_UvdNodeTrapsSeen;
+static ULONGLONG g_UvdNodeRoot;
+static ULONGLONG g_UvdNodeStartedAt;
+static volatile LONG g_UvdNodeJobs, g_UvdNodeLogs;
+
+void WddmVideoComplete(_Inout_ BC250_DEVICE* Device, UINT Fence);     // wddm.c
+
+static void UvdNodeLockInit(void)
+{
+    if (InterlockedCompareExchange(&g_UvdNodeLockReady, 1, 0) == 0) KeInitializeSpinLock(&g_UvdNodeLock);
+}
+
+BOOLEAN LiverpoolUvdNodeBusy(void)
+{
+    return g_UvdNodeHead != g_UvdNodeTail;
+}
+
+// Under g_UvdNodeLock: the head job onto the ring.
+static void UvdNodeKickLocked(LVP_HW* Hw)
+{
+    LVP_UVD* u = &g_Uvd;
+    const UVD_NODE_JOB* j;
+
+    if (g_UvdNodeOnRing || g_UvdNodeHead == g_UvdNodeTail || !u->Running ||
+        InterlockedCompareExchange(&g_UvdEscapeActive, 0, 0)) return;
+    j = &g_UvdNodeQueue[g_UvdNodeHead % UVD_NODE_JOBS];
+    if (j->Root != g_UvdNodeRoot) {
+        LvpVmSetPageTable(Hw, UVD_PROCESS_VMID, j->Root);
+        g_UvdNodeRoot = j->Root;
+    }
+    LvpGartFlush(Hw, UVD_PROCESS_VMID);                 // every job: a leaf PTE may have changed under the same root
+    UvdClientsVmid(Hw, UVD_PROCESS_VMID);
+    LvpWrite(Hw, UVD_LMI_RBC_IB_VMID, UVD_PROCESS_VMID);
+    g_UvdNodeTrapsSeen = InterlockedCompareExchange(&Hw->IhUvdTrap, 0, 0);
+    RingPut(u, UVD_PACKET0(UVD_LMI_RBC_IB_64BIT_BAR_LOW));  RingPut(u, (ULONG)j->Va);
+    RingPut(u, UVD_PACKET0(UVD_LMI_RBC_IB_64BIT_BAR_HIGH)); RingPut(u, (ULONG)(j->Va >> 32));
+    RingPut(u, UVD_PACKET0(UVD_RBC_IB_SIZE));                RingPut(u, j->Dwords);
+    // the trap: uvd_v5_0_ring_emit_fence's second half; the VCPU raises it once the IB's commands are done
+    RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
+    RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, 0);
+    RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 2);
+    RingCommit(Hw, u);
+    g_UvdNodeOnRing = TRUE;
+    g_UvdNodeStartedAt = KeQueryInterruptTime();
+}
+
+BOOLEAN LiverpoolUvdNodeSubmit(_Inout_ BC250_DEVICE* Device, ULONGLONG Root, ULONGLONG Va, ULONG Bytes, UINT Fence)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    KIRQL irql;
+    BOOLEAN ok = FALSE;
+
+    if (hw == NULL || g_UvdHw != hw || !g_Uvd.Running || Root == 0 || (Root & 0xFFFull) || Va == 0 || (Va & 3) ||
+        Bytes == 0 || (Bytes & 3) || Bytes / 4 > 0xFFFFFu)
+        return FALSE;
+    UvdNodeLockInit();
+    KeAcquireSpinLock(&g_UvdNodeLock, &irql);
+    if (g_UvdNodeTail - g_UvdNodeHead < UVD_NODE_JOBS) {
+        UVD_NODE_JOB* j = &g_UvdNodeQueue[g_UvdNodeTail % UVD_NODE_JOBS];
+        j->Root = Root; j->Va = Va; j->Dwords = Bytes / 4; j->Fence = Fence;
+        g_UvdNodeTail++;
+        UvdNodeKickLocked(hw);
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&g_UvdNodeLock, irql);
+    if (ok && InterlockedIncrement(&g_UvdNodeJobs) <= 4)
+        GuardLog("liverpool: uvd node: job fence %u, IB 0x%llX %lu dwords, root 0x%llX", Fence, Va, Bytes / 4, Root);
+    return ok;
+}
+
+// From the DPC (and the watchdog): each UVD trap since the kick retires the job on the ring; the next one starts.
+void LiverpoolUvdNodePoll(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    UINT done[UVD_NODE_JOBS];
+    ULONG n = 0, i;
+    KIRQL irql;
+
+    if (hw == NULL || !g_UvdNodeLockReady) return;
+    KeAcquireSpinLock(&g_UvdNodeLock, &irql);
+    UvdNodeKickLocked(hw);                              // a job held back by an escape job
+    while (g_UvdNodeOnRing && InterlockedCompareExchange(&hw->IhUvdTrap, 0, 0) != g_UvdNodeTrapsSeen) {
+        done[n++] = g_UvdNodeQueue[g_UvdNodeHead % UVD_NODE_JOBS].Fence;
+        g_UvdNodeHead++;
+        g_UvdNodeOnRing = FALSE;
+        UvdNodeKickLocked(hw);
+        if (n == UVD_NODE_JOBS) break;
+    }
+    if (g_UvdNodeOnRing && KeQueryInterruptTime() - g_UvdNodeStartedAt > 20000000ull &&
+        InterlockedIncrement(&g_UvdNodeLogs) <= 4)
+        GuardLog("liverpool: uvd node: job fence %u on the ring for 2 s: RPTR %lu WPTR %lu STATUS 0x%08X traps %ld",
+                 g_UvdNodeQueue[g_UvdNodeHead % UVD_NODE_JOBS].Fence, LvpRead(hw, UVD_RBC_RB_RPTR),
+                 LvpRead(hw, UVD_RBC_RB_WPTR), LvpRead(hw, UVD_STATUS), hw->IhUvdTrap);
+    KeReleaseSpinLock(&g_UvdNodeLock, irql);
+    for (i = 0; i < n; i++) WddmVideoComplete(Device, done[i]);
+}
+
+// ResetEngine / adapter reset of node 2: the queued jobs are dropped (their fences are the caller's to abort), UVD is
+// stopped and started again on the same memory. Returns the last fence that was submitted.
+UINT LiverpoolUvdNodeReset(_Inout_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    UINT last = 0;
+    KIRQL irql;
+
+    if (hw == NULL || g_UvdHw != hw) return 0;
+    UvdNodeLockInit();
+    KeAcquireSpinLock(&g_UvdNodeLock, &irql);
+    if (g_UvdNodeTail != g_UvdNodeHead) last = g_UvdNodeQueue[(g_UvdNodeTail - 1) % UVD_NODE_JOBS].Fence;
+    g_UvdNodeHead = g_UvdNodeTail;
+    g_UvdNodeOnRing = FALSE;
+    g_UvdNodeRoot = 0;
+    KeReleaseSpinLock(&g_UvdNodeLock, irql);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ExAcquireFastMutex(&g_UvdLock);
+        UvdStop(hw);
+        g_Uvd.Running = NT_SUCCESS(UvdStart(hw, &g_Uvd)) && NT_SUCCESS(UvdRingTest(hw, &g_Uvd));
+        ExReleaseFastMutex(&g_UvdLock);
+    }
+    GuardLog("liverpool: uvd node: reset, last submitted fence %u, UVD %s", last, g_Uvd.Running ? "running" : "DOWN");
+    return last;
 }

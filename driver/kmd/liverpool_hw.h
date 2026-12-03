@@ -109,6 +109,7 @@ typedef struct _LVP_HW {
     // Per source id below 64, where the display controller's sources are: how many entries, and the last one's data
     // word. The firmware leaves display interrupts of CRTC 0 enabled; they arrive here and are counted, no more.
     volatile LONG IhSource[64];
+    volatile LONG IhUvdTrap;        // IH source 124 entries: UVD traps, one at the end of each video node job
     ULONG IhSourceData[64];
     ULONGLONG IhSince;              // interrupt time at the enable
     BOOLEAN IhReported;
@@ -202,6 +203,13 @@ NTSTATUS LvpUcodeLoad(_Inout_ LVP_HW* Hw);
 extern volatile LONG g_LiverpoolUvd;
 void LiverpoolUvdTry(_Inout_ LVP_HW* Hw);
 void LiverpoolUvdShutdown(_Inout_ LVP_HW* Hw);
+BOOLEAN LiverpoolUvdRunning(void);
+// The video decode node (docs/uvd-video-node.md in ps4-uefi): node 2 on Liverpool.
+struct _BC250_DEVICE;
+BOOLEAN LiverpoolUvdNodeSubmit(_Inout_ struct _BC250_DEVICE* Device, ULONGLONG Root, ULONGLONG Va, ULONG Bytes, UINT Fence);
+void LiverpoolUvdNodePoll(_Inout_ struct _BC250_DEVICE* Device);
+BOOLEAN LiverpoolUvdNodeBusy(void);
+UINT LiverpoolUvdNodeReset(_Inout_ struct _BC250_DEVICE* Device);
 void LvpUcodeFree(_Inout_ LVP_HW* Hw);
 // Write one validated image into a microcode RAM through its address and data registers, as every loader of
 // this chip does: address 0, the words, then the version into the address register.

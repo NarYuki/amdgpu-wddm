@@ -170,6 +170,7 @@ void LvpIhDrain(_Inout_ LVP_HW* Hw)
             // The display's V_UPDATE (VISLANDS30_IV_SRCID_D1_V_UPDATE_INT, 7): the firmware left it enabled, about 60
             // a second. Nothing is written for it; LiverpoolDpc takes the count as the vertical blank.
             if (entry.Source == LVP_IH_SRC_D1_V_UPDATE) InterlockedIncrement(&Hw->IhVUpdate);
+            if (entry.Source == 124u) InterlockedIncrement(&Hw->IhUvdTrap);   // UVD's trap (GPCOM CMD 2): a node 2 job ended
             if (entry.Source == LVP_IH_SRC_CP_EOP) InterlockedIncrement(&Hw->IhEop);
             else if (entry.Source == LVP_IH_SRC_SDMA_TRAP) InterlockedIncrement(&Hw->IhSdmaTrap);
             else InterlockedIncrement(&Hw->IhOther);

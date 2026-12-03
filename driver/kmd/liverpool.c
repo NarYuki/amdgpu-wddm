@@ -405,6 +405,8 @@ static NTSTATUS LiverpoolStartFull(_Inout_ BC250_DEVICE* Device, BOOLEAN Message
                  Device->Post.Width, Device->Post.Height, g_CrtcHTotal, g_CrtcVTotal);
         return STATUS_GRAPHICS_INVALID_FREQUENCY;
     }
+    // UVD before WddmStart: WddmStart exposes it as node 2 (VIDEO_DECODE) only when it runs (docs/uvd-video-node.md).
+    if (Device->LiverpoolHw != NULL) LiverpoolUvdTry((LVP_HW*)Device->LiverpoolHw);
     GuardStartStep(L"WddmStart");
     status = WddmStart(Device);
     GuardLog("liverpool: full table: WddmStart 0x%08X, full %u", (ULONG)status, (UINT)Device->FullWddm);
@@ -562,7 +564,6 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     if (LiverpoolFullTable()) {
         status = LiverpoolStartFull(Device, message);
         if (!NT_SUCCESS(status)) goto failed;
-        if (Device->LiverpoolHw != NULL) LiverpoolUvdTry((LVP_HW*)Device->LiverpoolHw);
     }
 
     InterlockedExchange(&Device->RetainedPowerPhase, BC250_POWER_ACTIVE);

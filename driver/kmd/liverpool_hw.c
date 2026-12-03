@@ -661,6 +661,7 @@ void LiverpoolDpc(_In_ BC250_DEVICE* Device)
     if (Device->FullWddm) {
         WddmGpuFencePaging(Device);
         WddmGpuFence(Device);
+        LiverpoolUvdNodePoll(Device);      // node 2: the UVD traps the drain counted
         LiverpoolFullReport(Device);
         WddmLiverpoolFlipReport(Device);
         // The display's own vertical blank (V_UPDATE entries the drain counted): the VSync tick runs on it, and the

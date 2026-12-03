@@ -634,6 +634,10 @@ typedef struct _BC250_WDDM {
                                          // one node's fences. "The last completed fence ID" dxgkrnl checks against
                                          // is per node: LastReportedFence[node] (hang-recovery.md, 0.7.216.16)
     UINT NodeCount;                     // 1 with EnablePagingNode closed, 2 open, 3 with node 2 too; WddmStart
+    BOOLEAN VideoNode;                  // ps4: node 2 is UVD (VIDEO_DECODE), not the MEC compute ring (docs/uvd-video-node.md)
+    LONG VideoHwPending;                // ps4: node 2 jobs handed to UVD and not retired (liverpool_uvd.c)
+    BOOLEAN VideoDeferredValid;         // ps4: an empty node 2 submission retired behind them
+    UINT VideoDeferredFence;
     // M15.12 (docs/design/hang-recovery.md): the hang-recovery switch, read once. 0 = refusal
     // (ResetEngine refuses, ResetFromTimeout fails, 0x116). 1 or absent = a node-0 soft
     // recovery (kill the hung job's VMID waves, wait for the fence). Start-latched like EnablePagingNode.
@@ -1312,6 +1316,23 @@ static BC250_WDDM* WddmOf(_In_ const HANDLE hAdapter)
     return (device != NULL) ? (BC250_WDDM*)device->Wddm : NULL;
 }
 
+// ps4: ordinal 2 is the MEC compute ring unless this start made it the video decoder (wddm->VideoNode).
+BOOLEAN LiverpoolUvdRunning(void);
+BOOLEAN LiverpoolUvdNodeSubmit(_Inout_ BC250_DEVICE* Device, ULONGLONG Root, ULONGLONG Va, ULONG Bytes, UINT Fence);
+UINT LiverpoolUvdNodeReset(_Inout_ BC250_DEVICE* Device);
+static __inline BOOLEAN WddmNodeIsCompute(_In_opt_ const BC250_WDDM* Wddm, UINT Node)
+{
+    return Node == BC250_WDDM_NODE_COMPUTE && (Wddm == NULL || !Wddm->VideoNode);
+}
+static __inline BOOLEAN WddmComputeOpen(_In_opt_ const BC250_WDDM* Wddm)
+{
+    return Wddm != NULL && Wddm->NodeCount > BC250_WDDM_NODE_COMPUTE && !Wddm->VideoNode;
+}
+static __inline BOOLEAN WddmNodeIsVideo(_In_opt_ const BC250_WDDM* Wddm, UINT Node)
+{
+    return Wddm != NULL && Wddm->VideoNode && Node == BC250_WDDM_NODE_COMPUTE;
+}
+
 // ---- objects ---------------------------------------------------------------------------------------------------
 
 // Every object is on the adapter's list from the moment it exists, so that a process or a device that dxgkrnl
@@ -1801,6 +1822,7 @@ static void WddmRecordCompletionLocked(BC250_WDDM* Wddm, UINT FenceId, UINT Node
 // Caller holds Lock. Is a job of this IB node (0 or 2) on its ring?
 static BOOLEAN WddmRingPendingLocked(_In_ const BC250_WDDM* Wddm, UINT Node)
 {
+    if (WddmNodeIsVideo(Wddm, Node)) return Wddm->VideoHwPending != 0;
     return Node == BC250_WDDM_NODE_COMPUTE ? Wddm->ComputeHwPending : Wddm->HwPending;
 }
 
@@ -1876,12 +1898,33 @@ static void WddmCompleteSoftware(_Inout_ BC250_DEVICE* Device, UINT FenceId, UIN
     }
     // Node 1 returned above: its software fence goes through the paging FIFO (WddmSubmitPagingHardware).
     deferred = WddmRingPendingLocked(wddm, NodeOrdinal);
-    if (deferred && NodeOrdinal == BC250_WDDM_NODE_COMPUTE)
+    if (deferred && WddmNodeIsVideo(wddm, NodeOrdinal))
+    { wddm->VideoDeferredValid = TRUE; wddm->VideoDeferredFence = FenceId; }
+    else if (deferred && NodeOrdinal == BC250_WDDM_NODE_COMPUTE)
     { wddm->ComputeDeferredValid = TRUE; wddm->ComputeDeferredFence = FenceId; }
     else if (deferred) { wddm->DeferredValid = TRUE; wddm->DeferredFence = FenceId; }
     else WddmRecordCompletionLocked(wddm, FenceId, NodeOrdinal);
     KeReleaseSpinLock(&wddm->Lock, irql);
     if (!deferred) WddmQueueReport(wddm);
+}
+
+// ps4 (docs/uvd-video-node.md in ps4-uefi): a node 2 job retired on UVD (liverpool_uvd.c, from the DPC). Jobs retire
+// in submission order; an empty submission that came behind them retires with the last.
+void WddmVideoComplete(_Inout_ BC250_DEVICE* Device, UINT Fence)
+{
+    BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
+    KIRQL irql;
+
+    if (wddm == NULL || !wddm->VideoNode) return;
+    KeAcquireSpinLock(&wddm->Lock, &irql);
+    if (wddm->VideoHwPending > 0) wddm->VideoHwPending--;
+    WddmRecordCompletionLocked(wddm, Fence, BC250_WDDM_NODE_COMPUTE);
+    if (wddm->VideoHwPending == 0 && wddm->VideoDeferredValid) {
+        wddm->VideoDeferredValid = FALSE;
+        WddmRecordCompletionLocked(wddm, wddm->VideoDeferredFence, BC250_WDDM_NODE_COMPUTE);
+    }
+    KeReleaseSpinLock(&wddm->Lock, irql);
+    WddmQueueReport(wddm);
 }
 
 // Has the fence of the submission in flight arrived? Called from the IH DPC (pnp.c), from the submit and from the
@@ -1899,9 +1942,11 @@ static void WddmFailSubmission(_Inout_ BC250_DEVICE* Device, UINT FenceId, UINT 
     first=!wddm->RefusalPending[Node];
     wddm->RefusalPending[Node]=TRUE;
     wddm->WatchdogFaulted[Node]=TRUE;
-    if (Node==BC250_WDDM_NODE_COMPUTE) wddm->ComputeDeferredValid=FALSE;
+    if (WddmNodeIsVideo(wddm,Node)) wddm->VideoDeferredValid=FALSE;
+    else if (Node==BC250_WDDM_NODE_COMPUTE) wddm->ComputeDeferredValid=FALSE;
     else if (Node!=BC250_WDDM_NODE_COPY) wddm->DeferredValid=FALSE;
     if (Node==BC250_WDDM_NODE_COPY) GfxPagingSubmitFail(Device);
+    else if (WddmNodeIsVideo(wddm,Node)) {}                              // ps4: UVD has no gfx-side state to close
     else if (Node==BC250_WDDM_NODE_COMPUTE) GfxComputeClose(Device);     // node 2 does not witness the start
     else GfxSubmitFail(Device);
     KeReleaseSpinLock(&wddm->Lock,irql);
@@ -1925,7 +1970,7 @@ void WddmReportEngineFault(_In_ const BC250_DEVICE* Device, _In_z_ const char* W
     KIRQL irql;
     BOOLEAN first;
     if (wddm==NULL) return;
-    node=(Compute && wddm->NodeCount>BC250_WDDM_NODE_COMPUTE) ? BC250_WDDM_NODE_COMPUTE : BC250_WDDM_NODE_3D;
+    node=(Compute && WddmComputeOpen(wddm)) ? BC250_WDDM_NODE_COMPUTE : BC250_WDDM_NODE_3D;
     KeAcquireSpinLock(&wddm->Lock,&irql);
     first=!wddm->WatchdogFaulted[node];
     wddm->RefusalPending[node]=TRUE;
@@ -2652,7 +2697,7 @@ void WddmGpuFenceCompute(_Inout_ BC250_DEVICE* Device)
     KIRQL irql;
     BC250_GFX_COMPLETION* job;
 
-    if (wddm == NULL || wddm->NodeCount <= BC250_WDDM_NODE_COMPUTE) return;
+    if (!WddmComputeOpen(wddm)) return;
     KeAcquireSpinLock(&wddm->Lock, &irql);
     while (!wddm->Recovery[BC250_WDDM_NODE_COMPUTE].ResetActive &&
            (job = Bc250GfxQueueHead(&wddm->ComputePending)) != NULL &&
@@ -2770,18 +2815,18 @@ static BOOLEAN WddmSubmitComputeHardware(_Inout_ BC250_DEVICE* Device, _Inout_ B
 // otherwise one: the UMD submit with its hold, and ResetEngine.
 static BOOLEAN WddmRingAdmits(_In_ const BC250_DEVICE* Device, UINT Node)
 {
-    if (Node == BC250_WDDM_NODE_COMPUTE) return GfxComputeReady(Device) || GfxComputeBusy(Device);
+    if (WddmNodeIsCompute((const BC250_WDDM*)Device->Wddm, Node)) return GfxComputeReady(Device) || GfxComputeBusy(Device);
     return GfxSubmitReady(Device) || GfxSubmitBusy(Device);
 }
 
 static BOOLEAN WddmRingBusy(_In_ const BC250_DEVICE* Device, UINT Node)
 {
-    return Node == BC250_WDDM_NODE_COMPUTE ? GfxComputeBusy(Device) : GfxSubmitBusy(Device);
+    return WddmNodeIsCompute((const BC250_WDDM*)Device->Wddm, Node) ? GfxComputeBusy(Device) : GfxSubmitBusy(Device);
 }
 
 static void WddmRingFence(_Inout_ BC250_DEVICE* Device, UINT Node)
 {
-    if (Node == BC250_WDDM_NODE_COMPUTE) WddmGpuFenceCompute(Device);
+    if (WddmNodeIsCompute((const BC250_WDDM*)Device->Wddm, Node)) WddmGpuFenceCompute(Device);
     else WddmGpuFence(Device);
 }
 
@@ -3967,7 +4012,7 @@ static void WddmSummaryOf(_In_ BC250_WDDM* Wddm)
              Wddm->NodeCount > BC250_WDDM_NODE_COPY ? "open" : "closed", Wddm->PagingHwSubmitted,
              Wddm->PagingHwCompleted, Wddm->PagingHwTimeouts, Wddm->PagingHwRefused);
     GuardLog("wddm summary: node 2 (compute, %s): %ld hardware submitted, %ld completed, %ld refused, %ld polls",
-             Wddm->NodeCount > BC250_WDDM_NODE_COMPUTE ? "open" : "closed", Wddm->ComputeHwSubmitted,
+             WddmComputeOpen(Wddm) ? "open" : "closed", Wddm->ComputeHwSubmitted,
              Wddm->ComputeHwCompleted, Wddm->ComputeHwRefused, Wddm->ComputePolls);
     GuardLog("wddm: paging OS-private queue admissions=%ld (no submit allocation)",Wddm->PagingQueueBorrowed);
     // Which node SubmitCommandVirtual was called on, and how the node-1 ones were resolved against the paging
@@ -4874,13 +4919,20 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
     // so that its ordinal is 2 whatever else changes.
     if (wddm->NodeCount == BC250_WDDM_NODE_COPY + 1u && GfxComputeNodeGate(Device))
         wddm->NodeCount = BC250_WDDM_NODE_COMPUTE + 1u;
+    // ps4 (docs/uvd-video-node.md): on Liverpool the compute node is closed and node 2 is the video decoder (UVD), when
+    // UVD came up before this start (liverpool.c LiverpoolStartFull).
+    wddm->VideoNode = FALSE;
+    if (Device->Liverpool && wddm->NodeCount == BC250_WDDM_NODE_COPY + 1u && LiverpoolUvdRunning()) {
+        wddm->NodeCount = BC250_WDDM_NODE_COMPUTE + 1u;
+        wddm->VideoNode = TRUE;
+    }
     GuardLog("wddm: %u nodes: 3D%s%s", wddm->NodeCount, wddm->NodeCount > BC250_WDDM_NODE_COPY ? ", paging" : "",
-             wddm->NodeCount > BC250_WDDM_NODE_COMPUTE ? ", compute (MEC ring 1)" : "");
+             wddm->VideoNode ? ", video decode (UVD)" : wddm->NodeCount > BC250_WDDM_NODE_COMPUTE ? ", compute (MEC ring 1)" : "");
     // What this start can do with node 2, for the control app ("Compute queue" shows only where the switch has an
     // effect): Features\ComputeQueue, volatile, 1 open, 2 closed by EnableComputeQueue 0 alone, 0 closed by a gate
     // the person cannot open. A failed write leaves the switch hidden; the node itself does not depend on it.
     {
-        ULONG feature = (wddm->NodeCount > BC250_WDDM_NODE_COMPUTE) ? 1u :
+        ULONG feature = WddmComputeOpen(wddm) ? 1u :
                         (wddm->NodeCount == BC250_WDDM_NODE_COPY + 1u && GfxComputeNodeOffBySetting(Device)) ? 2u : 0u;
         NTSTATUS written = GuardVolatileStore(L"Features", L"ComputeQueue", feature);
 
@@ -5153,7 +5205,7 @@ void WddmPauseForPowerLoss(_Inout_ BC250_DEVICE* Device)
     wddm->PowerLostWork=WddmPowerBusyLocked(wddm);
     for (node=0;node<BC250_WDDM_NODE_COUNT_MAX;node++) {
         wddm->PowerLostSeq[node]=0;
-        if (node!=BC250_WDDM_NODE_3D && node!=BC250_WDDM_NODE_COMPUTE) continue;
+        if (node!=BC250_WDDM_NODE_3D && !WddmNodeIsCompute(wddm,node)) continue;
         tail=WddmRingPendingLocked(wddm,node) ? Bc250GfxQueueTail(WddmRingQueue(wddm,node)) : NULL;
         if (tail!=NULL) wddm->PowerLostSeq[node]=tail->Seq;
     }
@@ -6113,7 +6165,7 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
         // BD-404: the performance data of Task Manager and of the HLK test "WDDM2.7 Query Adapter Perf Data"
         // (perf_data.c). The 3D and compute nodes run on the GFX clock; the copy node does not.
         status = PerfDataQuery(device, QueryAdapterInfo, (wddm != NULL) ? wddm->NodeCount : BC250_WDDM_NODE_COUNT,
-                               (1u << BC250_WDDM_NODE_3D) | (1u << BC250_WDDM_NODE_COMPUTE));
+                               (1u << BC250_WDDM_NODE_3D) | (WddmComputeOpen(wddm) ? (1u << BC250_WDDM_NODE_COMPUTE) : 0u));
         break;
     case DXGKQAITYPE_HISTORYBUFFERPRECISION:
         // ASSUMPTION: zero bits is how a driver without a GPU timestamp counter says it has none. Nothing in the
@@ -6170,7 +6222,7 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
         CuModePatchCaps(device,QueryAdapterInfo->pOutputData,UMD_CAPS_BYTES);
         VramPatchCaps(device,QueryAdapterInfo->pOutputData,UMD_CAPS_BYTES);
         // Node 2 is a node a UMD may open a context on and submit to (bc250_umd_private.h, submittable_node_mask).
-        if (wddm != NULL && wddm->NodeCount > BC250_WDDM_NODE_COMPUTE)
+        if (WddmComputeOpen(wddm))
             UmdCapsOpenNode(QueryAdapterInfo->pOutputData, UMD_CAPS_BYTES, BC250_WDDM_NODE_COMPUTE);
         // DXGK_START_INFO.AdapterLuid is supplied by dxgkrnl at StartDevice.
         // Keep old-sized queries byte-compatible; never emit a partial trailer.
@@ -6282,6 +6334,12 @@ static NTSTATUS Bc250WddmGetNodeMetadata(_In_ const HANDLE hAdapter, UINT NodeOr
         // not something worth mis-declaring to dxgkrnl.
         pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
         RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"Copy");
+    }
+    else if (WddmNodeIsVideo(WddmOf(hAdapter), node))
+    {
+        // ps4: UVD (docs/uvd-video-node.md in ps4-uefi)
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_DECODE;
+        RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"UVD");
     }
     else if (node == BC250_WDDM_NODE_COMPUTE)
     {
@@ -8635,7 +8693,7 @@ static NTSTATUS WddmSubmitUmdImpl(_Inout_ BC250_DEVICE* Device, _In_opt_ BC250_W
         st = UmdBlobParseSubmit(bytes, umdLen, &ib);
     // The IB nodes are node 0 and, when it exists, node 2; each runs one IP (UmdBlobIpRunsOnNode).
     ringNode = Node == BC250_WDDM_NODE_3D ||
-               (Node == BC250_WDDM_NODE_COMPUTE && Wddm != NULL && Wddm->NodeCount > BC250_WDDM_NODE_COMPUTE);
+               (Node == BC250_WDDM_NODE_COMPUTE && WddmComputeOpen(Wddm));
     if (st != UMD_BLOB_OK || !ib.single_ib || !ringNode || !UmdBlobIpRunsOnNode(ib.ip_type, Node))
     {
         GuardLog("wddm: malformed virtual UMD submission fence %u rejected (blob %d, single %d, node %u)",
@@ -8947,6 +9005,30 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
         GuardLog("wddm: SubmitCommandVirtual fence %u node %u flags 0x%08X va 0x%llX size %u",
                  pSubmitCommand->SubmissionFenceId, node, pSubmitCommand->Flags.Value,
                  (ULONGLONG)pSubmitCommand->DmaBufferVirtualAddress, pSubmitCommand->DmaBufferSize);
+
+    // ps4: node 2 is UVD (docs/uvd-video-node.md in ps4-uefi). The DMA buffer is the UMD's UVD IB at a GPU VA of the
+    // context's process; liverpool_uvd.c runs it at VMID 14 under the context's root, and its trap retires it.
+    if (WddmNodeIsVideo(wddm, node))
+    {
+        KIRQL irql;
+        if (pSubmitCommand->DmaBufferSize == 0) {
+            WddmCompleteSoftware(device, pSubmitCommand->SubmissionFenceId, node);
+            return STATUS_SUCCESS;
+        }
+        if (context != NULL && context->RootPhysical != 0) {
+            KeAcquireSpinLock(&wddm->Lock, &irql);
+            wddm->VideoHwPending++;
+            KeReleaseSpinLock(&wddm->Lock, irql);
+            if (LiverpoolUvdNodeSubmit(device, context->RootPhysical, (ULONGLONG)pSubmitCommand->DmaBufferVirtualAddress,
+                                       pSubmitCommand->DmaBufferSize, pSubmitCommand->SubmissionFenceId))
+                return STATUS_SUCCESS;
+            KeAcquireSpinLock(&wddm->Lock, &irql);
+            wddm->VideoHwPending--;
+            KeReleaseSpinLock(&wddm->Lock, irql);
+        }
+        WddmFailSubmission(device, pSubmitCommand->SubmissionFenceId, node);
+        return STATUS_SUCCESS;
+    }
 
     // Node 1 retrieves commands only from this submission's OS-owned private buffer.
     // The record headers bind addresses to byte ranges; there is no global lookup/clamping.
@@ -9264,7 +9346,7 @@ static ULONG WddmAdapterQueueResets(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_
     head = Bc250GfxQueueHead(WddmRingQueue(Wddm, BC250_WDDM_NODE_3D));
     gfxKnown = head != NULL && head->Node == BC250_WDDM_NODE_3D && Bc250KillVmidValid(head->Vmid);
     if (gfxKnown) gfxVmid = head->Vmid;
-    if (NodeCount > BC250_WDDM_NODE_COMPUTE) {
+    if (NodeCount > BC250_WDDM_NODE_COMPUTE && !Wddm->VideoNode) {
         head = Bc250GfxQueueHead(WddmRingQueue(Wddm, BC250_WDDM_NODE_COMPUTE));
         computeKnown = head != NULL && head->Node == BC250_WDDM_NODE_COMPUTE && Bc250KillVmidValid(head->Vmid);
         if (computeKnown) computeVmid = head->Vmid;
@@ -9308,7 +9390,7 @@ static BOOLEAN WddmAdapterReset(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM
     BC250_ADAPTER_RINGS rings;
     BOOLEAN sdmaRingInUse = FALSE, signalled = FALSE, begun = FALSE, pagingOpen;
     UINT nodeCount = Wddm->NodeCount < BC250_WDDM_NODE_COUNT_MAX ? Wddm->NodeCount : BC250_WDDM_NODE_COUNT_MAX;
-    BOOLEAN computeNode = nodeCount > BC250_WDDM_NODE_COMPUTE;
+    BOOLEAN computeNode = nodeCount > BC250_WDDM_NODE_COMPUTE && !Wddm->VideoNode;
     UINT n, fence[BC250_WDDM_NODE_COUNT_MAX] = { 0 };
     int known[BC250_WDDM_NODE_COUNT_MAX] = { 0 };
     ULONG busy = 0, kills = 0, killMicros = 0, micros, seq = 0, qresetPlan = 0, pagingReleased = 0;
@@ -9518,7 +9600,7 @@ static NTSTATUS Bc250WddmResetFromTimeout(_In_ const HANDLE hAdapter)
 static void WddmAdapterRestart(_Inout_ BC250_DEVICE* Device, _Inout_ BC250_WDDM* Wddm)
 {
     UINT nodeCount = Wddm->NodeCount < BC250_WDDM_NODE_COUNT_MAX ? Wddm->NodeCount : BC250_WDDM_NODE_COUNT_MAX;
-    BOOLEAN computeNode = nodeCount > BC250_WDDM_NODE_COMPUTE;
+    BOOLEAN computeNode = nodeCount > BC250_WDDM_NODE_COMPUTE && !Wddm->VideoNode;
     BOOLEAN open[BC250_WDDM_NODE_COUNT_MAX] = { 0 };
     unsigned outcome[BC250_WDDM_NODE_COUNT_MAX] = { 0 };
     UINT windowFence[BC250_WDDM_NODE_COUNT_MAX] = { 0 };
@@ -9650,7 +9732,7 @@ static ULONG WddmResetAdmit(BC250_DEVICE* Device, BC250_WDDM* Wddm, UINT Node, K
             // Same lock and conditions as the mask, so ResetBegin must succeed.
             (void)Bc250HangResetBegin(&Wddm->Recovery[Node], 0);
             Wddm->WatchdogFaulted[Node] = TRUE;
-            if (Node == BC250_WDDM_NODE_COMPUTE) { GfxComputeClose(Device); KeCancelTimer(&Wddm->ComputeTimer); }
+            if (WddmNodeIsCompute(Wddm, Node)) { GfxComputeClose(Device); KeCancelTimer(&Wddm->ComputeTimer); }
             else { GfxSubmitClose(Device); KeCancelTimer(&Wddm->SubmitTimer); }
             return 0;
         }
@@ -9672,6 +9754,22 @@ static NTSTATUS Bc250WddmResetEngine(_In_ const HANDLE hAdapter, _Inout_ DXGKARG
     BC250_DEVICE* device = (BC250_DEVICE*)hAdapter;
     BC250_WDDM* wddm = WddmOf(hAdapter);
     (void)WddmFirstCalls(wddm, WddmDdiResetEngine);
+
+    // ps4: node 2 is UVD. Its jobs are dropped and UVD restarted; the newest submitted fence is the last aborted.
+    if (WddmNodeIsVideo(wddm, pResetEngine->NodeOrdinal)) {
+        KIRQL irql;
+        UINT last = LiverpoolUvdNodeReset(device);
+        KeAcquireSpinLock(&wddm->Lock, &irql);
+        wddm->VideoHwPending = 0;
+        wddm->VideoDeferredValid = FALSE;
+        wddm->WatchdogFaulted[BC250_WDDM_NODE_COMPUTE] = FALSE;
+        wddm->RefusalPending[BC250_WDDM_NODE_COMPUTE] = FALSE;
+        if (last == 0) last = (UINT)wddm->SubmittedFence[BC250_WDDM_NODE_COMPUTE];
+        KeReleaseSpinLock(&wddm->Lock, irql);
+        pResetEngine->LastAbortedFenceId = last;
+        GuardLog("wddm: ResetEngine node 2 (UVD): last aborted fence %u", last);
+        return STATUS_SUCCESS;
+    }
 
     // M15.12 stage 1 (docs/design/hang-recovery.md), behind HangRecoveryMode, for the two IB nodes: node 0 (3D) and
     // node 2 (compute), each on its own ring, queue and fence. Node 1 (paging) is never soft-recovered: dxgkrnl
