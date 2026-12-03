@@ -124,6 +124,21 @@ static void Delay(ULONG Microseconds)
     KeDelayExecutionThread(KernelMode, FALSE, &t);
 }
 
+// SMC indirect space (cik_smc.c RREG32_SMC: SMC_IND_INDEX_0 / SMC_IND_DATA_0). Reads only, and only with
+// Ps4GpuUvd bit 3: the UVD clock dividers Orbis left (CG_VCLK_CNTL / CG_DCLK_CNTL and their status).
+#define SMC_IND_INDEX_0     0x0080u
+#define SMC_IND_DATA_0      0x0081u
+#define ixCG_DCLK_CNTL      0xC050009Cu
+#define ixCG_DCLK_STATUS    0xC05000A0u
+#define ixCG_VCLK_CNTL      0xC05000A4u
+#define ixCG_VCLK_STATUS    0xC05000A8u
+
+static ULONG SmcRead(LVP_HW* Hw, ULONG Index)
+{
+    LvpWrite(Hw, SMC_IND_INDEX_0, Index);
+    return LvpRead(Hw, SMC_IND_DATA_0);
+}
+
 static void Rmw(LVP_HW* Hw, ULONG Reg, ULONG And, ULONG Or)
 {
     LvpWrite(Hw, Reg, (LvpRead(Hw, Reg) & And) | Or);
@@ -346,6 +361,11 @@ void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
     GuardLog("liverpool: uvd: firmware buffer at GPU 0x%llX (%lu bytes), ring at 0x%llX, fence 0x%llX, window %lu pages "
              "at 0x%llX", u->Fw.Gpu, u->Fw.Bytes, u->Ring.Gpu, u->Fence.Gpu, u->WindowPages,
              (ULONGLONG)u->WindowPage * LVP_GPU_PAGE_SIZE);
+    if (InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0) & 8) {
+        GuardLog("liverpool: uvd: smc reads next (Ps4GpuUvd bit 3)");
+        GuardLog("liverpool: uvd: CG_VCLK_CNTL 0x%08X STATUS 0x%08X", SmcRead(Hw, ixCG_VCLK_CNTL), SmcRead(Hw, ixCG_VCLK_STATUS));
+        GuardLog("liverpool: uvd: CG_DCLK_CNTL 0x%08X STATUS 0x%08X", SmcRead(Hw, ixCG_DCLK_CNTL), SmcRead(Hw, ixCG_DCLK_STATUS));
+    }
     status = UvdStart(Hw, u);
     if (NT_SUCCESS(status)) status = UvdRingTest(Hw, u);
     if (NT_SUCCESS(status) && mode == 1) {
