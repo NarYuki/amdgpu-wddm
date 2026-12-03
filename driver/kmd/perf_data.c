@@ -12,7 +12,6 @@
 #include "asic_ip.h"
 #include "bc250_oc.h"
 #include "perf_data.h"
-#include "liverpool_hw.h"
 
 // The sizes dxgkrnl 26100.9974 passes as OutputDataSize (perf_data.h). d3dkmdt.h packs these structures to 1 byte.
 C_ASSERT(sizeof(DXGK_NODE_PERFDATA) == 0x2C);
@@ -33,27 +32,24 @@ static NTSTATUS PerfInputStatus(int Verdict)
 // yet). Without that hypervisor the instruction faults; the fault is caught once and the source given up.
 static volatile LONG g_LiverpoolTempGone;
 
-// First choice: the GPU's own sensor, ci_dpm's ci_get_temp - CG_MULT_THERMAL_STATUS.CTF_TEMP (bits 17:9, degrees C)
-// in SMC space (SMC_IND_INDEX_0 / DATA_0, reads only; the UVD bring-up read this space without trouble).
+// First choice: the APU's own sensor, which the GPU shares a die with - Tctl in the northbridge's PCI function
+// D18F3xA4 (Reported Temperature Control, CurTmp bits 31:21 in 1/8 C, minus 49 C when CurTmpTjSel is 3), as the
+// UEFI setup app reads it (HwInfo.c). A configuration read only.
 static int LiverpoolSensor(BC250_DEVICE* Device, unsigned* Celsius)
 {
-    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
-    ULONG v;
-    if (hw == NULL) return 0;
-    LvpWrite(hw, 0x80u, 0xC0300014u);
-    {
-        static volatile LONG logged;
-        ULONG raw = LvpRead(hw, 0x81u);
-        if (InterlockedIncrement(&logged) <= 3) {
-            ULONG i, r[4];
-            static const ULONG ix[4] = { 0xC0300010u, 0xC0300014u, 0xC0300024u, 0xC0300080u };
-            for (i = 0; i < 4; i++) { LvpWrite(hw, 0x80u, ix[i]); r[i] = LvpRead(hw, 0x81u); }
-            GuardLog("liverpool: temp: CG_MULT_THERMAL_STATUS 0x%08X; 0x%08X 0x%08X 0x%08X 0x%08X", raw, r[0], r[1], r[2], r[3]);
-        }
-        v = (raw >> 9) & 0x1FFu;
-    }
-    if (v < 10 || v > 125) return 0;
-    *Celsius = v;
+    PCI_SLOT_NUMBER slot;
+    ULONG v = 0;
+    LONG milli;
+    UNREFERENCED_PARAMETER(Device);
+    slot.u.AsULONG = 0;
+    slot.u.bits.DeviceNumber = 0x18;
+    slot.u.bits.FunctionNumber = 3;
+    if (HalGetBusDataByOffset(PCIConfiguration, 0, slot.u.AsULONG, &v, 0xA4, sizeof(v)) != sizeof(v) || v == 0xFFFFFFFFu)
+        return 0;
+    milli = (LONG)((v >> 21) & 0x7FFu) * 125;
+    if (((v >> 16) & 3u) == 3u) milli -= 49000;
+    if (milli < 10000 || milli > 125000) return 0;
+    *Celsius = (unsigned)((milli + 500) / 1000);
     return 1;
 }
 
