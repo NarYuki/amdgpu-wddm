@@ -54,13 +54,13 @@ static void LvpUvdProbe(_In_ LVP_HW* Hw)
 {
     int cpu[4];
     __cpuid(cpu, 1);
-    GuardLog("liverpool: uvd probe: cpu rev 0x%08X (%s), SRBM_STATUS 0x%08X SRBM_SOFT_RESET 0x%08X STATUS 0x%08X "
-             "VCPU_CNTL 0x%08X SOFT_RESET 0x%08X LMI_STATUS 0x%08X RB_CNTL 0x%08X CGC_CTRL 0x%08X CGC_GATE 0x%08X "
-             "MASTINT_EN 0x%08X PGFSM 0x%08X",
+    GuardLog("liverpool: uvd probe: cpu rev 0x%08X (%s), SRBM_STATUS 0x%08X SRBM_SOFT_RESET 0x%08X STATUS 0x%08X",
              (ULONG)cpu[0], ((ULONG)cpu[0] & 0xFFFFFF00u) == 0x710F00u && (ULONG)cpu[0] > 0x710F2Fu ? "native UVD" : "not native",
-             LvpRead(Hw, 0x394), LvpRead(Hw, 0x398), LvpRead(Hw, 0x3DAF), LvpRead(Hw, 0x3D98), LvpRead(Hw, 0x3DA0),
-             LvpRead(Hw, 0x3D67), LvpRead(Hw, 0x3DA9), LvpRead(Hw, 0x3D2C), LvpRead(Hw, 0x3D2A), LvpRead(Hw, 0x3D40),
-             LvpRead(Hw, 0x38C0));
+             LvpRead(Hw, 0x394), LvpRead(Hw, 0x398), LvpRead(Hw, 0x3DAF));
+    GuardLog("liverpool: uvd probe: VCPU_CNTL 0x%08X SOFT_RESET 0x%08X LMI_STATUS 0x%08X RB_CNTL 0x%08X",
+             LvpRead(Hw, 0x3D98), LvpRead(Hw, 0x3DA0), LvpRead(Hw, 0x3D67), LvpRead(Hw, 0x3DA9));
+    GuardLog("liverpool: uvd probe: CGC_CTRL 0x%08X CGC_GATE 0x%08X MASTINT_EN 0x%08X PGFSM 0x%08X",
+             LvpRead(Hw, 0x3D2C), LvpRead(Hw, 0x3D2A), LvpRead(Hw, 0x3D40), LvpRead(Hw, 0x38C0));
 }
 
 ULONG LvpRead(_In_ LVP_HW* Hw, ULONG Reg)
