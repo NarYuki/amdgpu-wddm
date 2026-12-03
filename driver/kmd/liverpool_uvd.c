@@ -588,6 +588,9 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
                     GuardLog("liverpool: uvd:   fence 0x%llX: %s", Job->FenceVa,
                              VidMmTranslate(ContextRoot, Job->FenceVa, &(ULONGLONG){0}, &(BOOLEAN){0}) ? "mapped" : "no mapping");
                 }
+                if (processVm) GuardLog("liverpool: uvd:   VM_CONTEXTS_DISABLE 0x%08X, context1 range 0x%08X..0x%08X",
+                                        LvpRead(hw, LVP_mmVM_CONTEXTS_DISABLE), LvpRead(hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_START_ADDR),
+                                        LvpRead(hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR));
                 if (processVm) GuardLog("liverpool: uvd:   root 0x%llX, VMID 15 base 0x%08X, CNTL 0x%08X", ContextRoot,
                                         LvpRead(hw, LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + 7), LvpRead(hw, LVP_mmVM_CONTEXT1_CNTL));
                 break;
