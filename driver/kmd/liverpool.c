@@ -572,7 +572,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     GuardStage(StageStartDone);
     GuardRecordStartStarted();
     if (Device->FullWddm)
-        GuardLog("liverpool: started, FULL WDDM TABLE, paging node on SDMA0, CPU present into the firmware scan-out");
+        GuardLog("liverpool: started, FULL WDDM TABLE, paging node on SDMA0, presents by page flip (copies on SDMA1)");
     else
     GuardLog("liverpool: started, display-only, %s", Device->LiverpoolHw != NULL && ((LVP_HW*)Device->LiverpoolHw)->Reached != 0 ?
              "stage 1 engines behind it" : "no register written");
