@@ -461,7 +461,7 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                      SmcRead(hw, ixCG_DCLK_STATUS));
         }
         u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
-        if (Job->Flags & LVP_UVD_JOB_VIA_IB) {
+        if (!(Job->Flags & LVP_UVD_JOB_IN_RING)) {
             // the commands in an indirect buffer (second half of the fence page), as amdgpu sends a UVD job
             volatile ULONG* ib = (volatile ULONG*)((PUCHAR)u->Fence.Va + 0x800);
             ULONG n2 = 0;
@@ -484,12 +484,13 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                 if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
                 else Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
         }
-        // uvd_v5_0_ring_emit_fence (the trap after it unless LVP_UVD_JOB_NO_TRAP)
+        // uvd_v5_0_ring_emit_fence, without the trap unless asked (a decode never finished with the commands in the ring and
+        // the trap after the fence; through an IB and without the trap, as linux-psx submits, it does)
         RingPut(u, UVD_PACKET0(UVD_CONTEXT_ID)); RingPut(u, seq);
         RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, (ULONG)u->Fence.Gpu);
         RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, (ULONG)(u->Fence.Gpu >> 32) & 0xFFu);
         RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 0);
-        if (!(Job->Flags & LVP_UVD_JOB_NO_TRAP)) {
+        if (Job->Flags & LVP_UVD_JOB_TRAP) {
             RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
             RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, 0);
             RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 2);

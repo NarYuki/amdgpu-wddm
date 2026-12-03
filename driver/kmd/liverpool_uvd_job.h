@@ -9,8 +9,8 @@
 #define LVP_UVD_JOB_VERSION   1u
 #define LVP_UVD_MAX_BUFFERS   8u
 #define LVP_UVD_MAX_COMMANDS  12u
-#define LVP_UVD_JOB_VIA_IB    1u          // commands in an indirect buffer, as amdgpu submits
-#define LVP_UVD_JOB_NO_TRAP   2u          // fence without the trap command after it
+#define LVP_UVD_JOB_IN_RING   1u          // test only: commands in the ring instead of an indirect buffer
+#define LVP_UVD_JOB_TRAP      2u          // test only: the trap command after the fence
 #define LVP_UVD_CMD_ENGINE_KICK 0xFFFF0001u  // not a GPCOM command: UVD_ENGINE_CNTL = 1, the end of a decode (ac_uvd_dec.c)
 
 typedef struct _LVP_UVD_BUFFER {
