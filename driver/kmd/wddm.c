@@ -331,6 +331,7 @@ typedef struct _BC250_WDDM_OBJECT {
     ULONGLONG RootPhysical;             // contexts: the root page table VidMm last set, as a physical address; 0 = none
     PAGING_CAPTURE_OWNER Captures;     // contexts: CPU-only plans, released on completion or object teardown
     HANDLE OwnerDevice;                 // contexts/opened allocations: DDI device identity
+    HANDLE CreatorProcess;              // devices: the process CreateDevice ran in (ps4: the UVD escape's root lookup)
     HANDLE BackingAllocation;           // opened: verified CreateAllocation object, never guessed. A value only:
     ULONGLONG BackingSerial;            // valid while an indexed ALLOCATION at that address has this Serial
                                         // (WddmBackingAllocationLocked); nothing clears it when the allocation goes
@@ -1387,6 +1388,29 @@ ULONGLONG WddmDeviceRoot(_In_ HANDLE hAdapter, _In_opt_ HANDLE hDevice)
             root = o->RootPhysical;
             break;
         }
+    }
+    KeReleaseSpinLock(&wddm->Lock, irql);
+    return root;
+}
+
+// ps4: the root page table of the calling process (an escape runs in its caller's context): a context with a root of
+// a device that this process created. Every device of a process shares the process's GPU VA space.
+ULONGLONG WddmProcessRoot(_In_ HANDLE hAdapter)
+{
+    BC250_WDDM* wddm = WddmOf(hAdapter);
+    const HANDLE me = PsGetCurrentProcessId();
+    ULONGLONG root = 0;
+    KIRQL irql;
+    LIST_ENTRY* link;
+
+    if (wddm == NULL) return 0;
+    KeAcquireSpinLock(&wddm->Lock, &irql);
+    for (link = wddm->Objects.Flink; link != &wddm->Objects && root == 0; link = link->Flink) {
+        BC250_WDDM_OBJECT* o = CONTAINING_RECORD(link, BC250_WDDM_OBJECT, Link);
+        BC250_WDDM_OBJECT* dev;
+        if (o->Magic != BC250_WDDM_MAGIC_CONTEXT || o->RootPhysical == 0) continue;
+        dev = WddmObject(o->OwnerDevice, BC250_WDDM_MAGIC_DEVICE);
+        if (dev != NULL && dev->CreatorProcess == me) root = o->RootPhysical;
     }
     KeReleaseSpinLock(&wddm->Lock, irql);
     return root;
@@ -6275,6 +6299,7 @@ static NTSTATUS Bc250WddmCreateDevice(_In_ const HANDLE hAdapter, _Inout_ DXGKAR
 
     if (object == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     pCreateDevice->hDevice = object;
+    object->CreatorProcess = PsGetCurrentProcessId();
     // The process too (BD-090): after a runtime restart, whether DWM's process opened a device on the new start.
     if (WddmFirstCalls(wddm, WddmDdiCreateDevice)) GuardLog("wddm: CreateDevice flags 0x%08X pasid %u pid %lu", flags,
         pCreateDevice->Pasid, HandleToULong(PsGetCurrentProcessId()));
