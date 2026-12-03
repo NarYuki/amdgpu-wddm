@@ -374,6 +374,7 @@ void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
     if (NT_SUCCESS(status) && mode == 1) {
         u->Running = TRUE;
         g_UvdHw = Hw;
+        ExSetTimerResolution(10000, TRUE);     // 1 ms: the job wait sleeps instead of spinning
         GuardLog("liverpool: uvd: running, decode jobs accepted");
         return;
     }
@@ -387,6 +388,7 @@ void LiverpoolUvdShutdown(_Inout_ LVP_HW* Hw)
     ExAcquireFastMutex(&g_UvdLock);
     g_Uvd.Running = FALSE;
     g_UvdHw = NULL;
+    ExSetTimerResolution(0, FALSE);
     UvdStop(Hw);
     UvdRelease(Hw, &g_Uvd);
     ExReleaseFastMutex(&g_UvdLock);
@@ -595,8 +597,11 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
                                         LvpRead(hw, LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + 7), LvpRead(hw, LVP_mmVM_CONTEXT1_CNTL));
                 break;
             }
-            if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 20000) KeStallExecutionProcessor(20);
-            else Delay(500);
+            // A 1080p H.264 frame takes UVD about 13 ms: spin only for the first 0.3 ms (small jobs: create, destroy), then
+            // sleep in 1 ms steps (the timer runs at 1 ms resolution while UVD is up, LiverpoolUvdTry), so a decode costs
+            // the CPU almost nothing.
+            if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 300) KeStallExecutionProcessor(20);
+            else Delay(1000);
         }
         t1 = KeQueryPerformanceCounter(NULL);
         Job->Microseconds = (ULONG)((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart);
