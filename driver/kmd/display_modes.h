@@ -47,6 +47,14 @@ static __inline unsigned long Bc250SourceModeFormats(int Composed, unsigned long
             if (pass == 0 ? !scanout : (scanout || !composed)) continue;
             if (n < Max) Formats[n] = rows[i].d3dddi;
             ++n;
+            // ps4: the firmware plane's BGRA8 row is also offered as X8R8G8B8, the 32-bit format of every D3D9
+            // display mode (the D3D9 runtime lists the modes of X8R8G8B8, A2R10G10B10 and R5G6B5 only: with A8R8G8B8
+            // alone it found no mode and reported no HAL, docs/d3d9-ddi.md in ps4-uefi). The plane shows both alike
+            // (plane_format.h).
+            if (pass == 0 && rows[i].d3dddi == AMDGPU_WDDM_D3DDDI_A8R8G8B8) {
+                if (n < Max) Formats[n] = AMDGPU_WDDM_D3DDDI_X8R8G8B8;
+                ++n;
+            }
         }
     }
     return n;
@@ -69,7 +77,8 @@ static __inline int Bc250SourceModeAdmitted(int Composed, unsigned long Format)
 // asks for the format gets a row size for a mode the plane cannot show instead of the 0 that means "no mode".
 static __inline unsigned long Bc250SourceModeStride(unsigned long Format, unsigned long PostPitch)
 {
-    const AMDGPU_WDDM_SURFACE_FORMAT* row = amdgpu_wddm_surface_format_by_d3dddi((unsigned int)Format);
+    const AMDGPU_WDDM_SURFACE_FORMAT* row = amdgpu_wddm_surface_format_by_d3dddi(
+        (unsigned int)(Format == AMDGPU_WDDM_D3DDDI_X8R8G8B8 ? AMDGPU_WDDM_D3DDDI_A8R8G8B8 : Format));
     unsigned long pixels;
     if (!row || row->bytes_per_pixel < 4 || PostPitch == 0 || (PostPitch & 3ul)) return 0;
     pixels = PostPitch / 4ul;
