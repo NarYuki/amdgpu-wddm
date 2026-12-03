@@ -8,7 +8,7 @@
 // ps4: the hosted (desktop, dwm.exe) UMD is radeonsi too; Zink is not shipped.
 #define AMDGPU_HOSTED_UMD_FILE L"bc250d3d_radeonsi.dll"
 // ps4: the application GPU UMD the router loads, next to the router (radeonsi on the WDDM winsys).
-#define AMDGPU_ROUTER_APP_UMD_RELATIVE L"bc250d3d_radeonsi.dll"
+#define AMDGPU_ROUTER_APP_UMD_RELATIVE L"amdgpu_wddm_d3d11.dll"   /* ps4: the D3D11.1 shell (DXVK engine + hosted RADV) */
 #define AMDGPU_APP_UMD_RELATIVE L"..\\d3d11\\amdgpu_wddm_d3d11.dll"
 #define AMDGPU_D3D11_CONFIG_FILE L"amdgpu_wddm_d3d11.config"
 #define AMDGPU_DXVK_FILE L"amdgpu_wddm_dxvk.dll"
