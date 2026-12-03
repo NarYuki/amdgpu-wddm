@@ -27,6 +27,26 @@ static NTSTATUS PerfInputStatus(int Verdict)
     return Verdict == BC250_PERF_INPUT_OK ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
+// PS4 (Liverpool): the APU temperature, which only the system controller (ICC) knows. The PS4 hypervisor under
+// Windows (Ps4HvDxe) reads it every 3 s for its fan loop and answers VMMCALL 'PS4T' with it in degrees C (-1: none
+// yet). Without that hypervisor the instruction faults; the fault is caught once and the source given up.
+static volatile LONG g_LiverpoolTempGone;
+
+static int LiverpoolTemperature(unsigned* Celsius)
+{
+    unsigned long long rax = 0x54345350ull;
+    if (InterlockedCompareExchange(&g_LiverpoolTempGone, 0, 0)) return 0;
+    __try {
+        __asm__ __volatile__("vmmcall" : "+a"(rax) : : "rcx", "rdx", "memory");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedExchange(&g_LiverpoolTempGone, 1);
+        return 0;
+    }
+    if (rax == 0 || rax > 150) return 0;
+    *Celsius = (unsigned)rax;
+    return 1;
+}
+
 static void PerfSources(BC250_DEVICE* Device, BC250_PERF_SOURCES* S)
 {
     BC250_DPM_SNAP dpm;
@@ -59,6 +79,15 @@ static void PerfSources(BC250_DEVICE* Device, BC250_PERF_SOURCES* S)
                          &rpm)) {
         S->FanValid = 1;
         S->FanRpm = rpm;
+    }
+    if (Device->Liverpool) {
+        unsigned c;
+        if (LiverpoolTemperature(&c)) {
+            S->TemperatureValid = 1;
+            S->TemperatureMc = c * 1000u;
+        }
+        S->TemperatureWarningMc = 85000u;       // the fan curve's top point is 80 C
+        S->TemperatureMaxMc = 95000u;
     }
     S->PoweredOn = InterlockedCompareExchange(&Device->RetainedPowerPhase, 0, 0) == BC250_POWER_ACTIVE;
     if (bc250_board_supported((unsigned)InterlockedCompareExchange(&Device->BoardMemoryProviderId, 0, 0))) {

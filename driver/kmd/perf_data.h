@@ -155,7 +155,7 @@ static __inline void Bc250PerfFillCaps(const BC250_PERF_SOURCES* S, BC250_PERF_C
     Out->MaxMemoryBandwidth = Out->MaxPCIEBandwidth = 0ull;
     Out->MaxFanRPM = 0u;
     Out->TemperatureMax = Out->TemperatureWarning = 0u;
-    if (!S->EnvelopeValid) return;
+    if (!S->EnvelopeValid && S->TemperatureMaxMc == 0) return;      // PS4: thermal limits without a clock envelope
     Out->TemperatureMax = Bc250PerfDeciCelsius(S->TemperatureMaxMc);
     Out->TemperatureWarning = Bc250PerfDeciCelsius(S->TemperatureWarningMc);
 }
