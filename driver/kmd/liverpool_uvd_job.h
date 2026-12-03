@@ -9,6 +9,7 @@
 #define LVP_UVD_JOB_VERSION   1u
 #define LVP_UVD_MAX_BUFFERS   8u
 #define LVP_UVD_MAX_COMMANDS  12u
+#define LVP_UVD_CMD_ENGINE_KICK 0xFFFF0001u  // not a GPCOM command: UVD_ENGINE_CNTL = 1, the end of a decode (ac_uvd_dec.c)
 
 typedef struct _LVP_UVD_BUFFER {
     unsigned long long Address;     // user virtual address

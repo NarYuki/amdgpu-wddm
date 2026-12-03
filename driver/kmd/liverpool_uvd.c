@@ -60,6 +60,7 @@ volatile LONG g_LiverpoolUvd = 0;   // Ps4GpuUvd 1: try the bring-up once at sta
 #define UVD_GPCOM_VCPU_CMD              0x3BC3u
 #define UVD_GPCOM_VCPU_DATA0            0x3BC4u
 #define UVD_GPCOM_VCPU_DATA1            0x3BC5u
+#define UVD_ENGINE_CNTL                 0x3BC6u
 #define UVD_UDEC_ADDR_CONFIG            0x3BD3u
 #define UVD_UDEC_DB_ADDR_CONFIG         0x3BD4u
 #define UVD_UDEC_DBW_ADDR_CONFIG        0x3BD5u
@@ -387,6 +388,7 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         return STATUS_INVALID_PARAMETER;
     for (i = 0; i < Job->CommandCount; i++) {
         const LVP_UVD_COMMAND* c = &Job->Command[i];
+        if (c->Cmd == LVP_UVD_CMD_ENGINE_KICK) continue;
         if (c->Buffer >= Job->BufferCount || c->Offset >= Job->Buffer[c->Buffer].Bytes || c->Cmd > 0xFFFFu)
             return STATUS_INVALID_PARAMETER;
     }
@@ -423,7 +425,8 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         LvpGartFlush(hw, 0);
         seq = ++u->Seq;
         for (i = 0; i < Job->CommandCount; i++)
-            Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
+            if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
+            else Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
         // uvd_v5_0_ring_emit_fence
         RingPut(u, UVD_PACKET0(UVD_CONTEXT_ID)); RingPut(u, seq);
         Emit3(u, u->Fence.Gpu, 0);
