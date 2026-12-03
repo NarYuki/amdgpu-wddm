@@ -517,6 +517,7 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
                      SmcRead(hw, ixCG_DCLK_STATUS));
         }
         u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
+        LvpWrite(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS, LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS));
         if (!(Job->Flags & LVP_UVD_JOB_IN_RING)) {
             // the commands in an indirect buffer (second half of the fence page), as amdgpu sends a UVD job
             volatile ULONG* ib = (volatile ULONG*)((PUCHAR)u->Fence.Va + 0x800);
@@ -576,6 +577,16 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
                     BOOLEAN sys = FALSE, ok = processVm ? VidMmTranslate(ContextRoot, base[i], &phys, &sys) : FALSE;
                     GuardLog("liverpool: uvd:   buffer %lu at GPU 0x%llX, %lu bytes: %s 0x%llX%s", i, base[i], Job->Buffer[i].Bytes,
                              ok ? "maps to" : "no mapping", phys, ok ? (sys ? " (system)" : " (local)") : "");
+                }
+                if (processVm) {
+                    ULONG pg;
+                    for (pg = 0; pg < 4; pg++) {
+                        ULONGLONG phys = 0, va = (base[0] & ~0xFFFull) + pg * 0x1000ull;
+                        BOOLEAN sys = FALSE, ok = VidMmTranslate(ContextRoot, va, &phys, &sys);
+                        GuardLog("liverpool: uvd:   page 0x%llX: %s 0x%llX", va, ok ? "maps to" : "no mapping", phys);
+                    }
+                    GuardLog("liverpool: uvd:   fence 0x%llX: %s", Job->FenceVa,
+                             VidMmTranslate(ContextRoot, Job->FenceVa, &(ULONGLONG){0}, &(BOOLEAN){0}) ? "mapped" : "no mapping");
                 }
                 if (processVm) GuardLog("liverpool: uvd:   root 0x%llX, VMID 15 base 0x%08X, CNTL 0x%08X", ContextRoot,
                                         LvpRead(hw, LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + 7), LvpRead(hw, LVP_mmVM_CONTEXT1_CNTL));
