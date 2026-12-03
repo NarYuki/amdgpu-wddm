@@ -206,9 +206,14 @@ static NTSTATUS UvdStart(LVP_HW* Hw, LVP_UVD* U)
         LvpWrite(Hw, UVD_RBC_RB_CNTL, rb);
         LvpWrite(Hw, UVD_RBC_RB_CNTL, rb & ~0x10000u);
     }
-    // the MGCG Linux sets right after start
-    CtxWrite(Hw, ixUVD_CGC_MEM_CTRL, CtxRead(Hw, ixUVD_CGC_MEM_CTRL) | 0xFFFu);
-    Rmw(Hw, UVD_CGC_CTRL, ~0u, 1);
+    // the MGCG Linux sets right after start; Ps4GpuUvd bit 2 (value 5) leaves the clocks ungated
+    if (!(InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0) & 4)) {
+        CtxWrite(Hw, ixUVD_CGC_MEM_CTRL, CtxRead(Hw, ixUVD_CGC_MEM_CTRL) | 0xFFFu);
+        Rmw(Hw, UVD_CGC_CTRL, ~0u, 1);
+    }
+    GuardLog("liverpool: uvd: clocks CGC_CTRL 0x%08X CGC_GATE 0x%08X SUVD_CGC_GATE 0x%08X SOFT_RESET 0x%08X VCPU_CNTL 0x%08X",
+             LvpRead(Hw, UVD_CGC_CTRL), LvpRead(Hw, UVD_CGC_GATE), LvpRead(Hw, UVD_SUVD_CGC_GATE), LvpRead(Hw, UVD_SOFT_RESET),
+             LvpRead(Hw, UVD_VCPU_CNTL));
     return STATUS_SUCCESS;
 }
 
@@ -288,7 +293,7 @@ void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
 
     ExInitializeFastMutex(&g_UvdLock);
     g_UvdHw = NULL;
-    mode = (ULONG)InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0);
+    mode = (ULONG)InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0) & 3u;
     if (mode == 0) return;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     RtlZeroMemory(u, sizeof(*u));
@@ -451,6 +456,8 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                          CtxRead(hw, ixUVD_LMI_VMID_INTERNAL3));
                 GuardLog("liverpool: uvd: VM fault ctx0 0x%08X at page 0x%08X (at start 0x%08X)",
                          LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR), u->Fault0);
+                GuardLog("liverpool: uvd: CGC_CTRL 0x%08X CGC_GATE 0x%08X SOFT_RESET 0x%08X VCPU_CNTL 0x%08X",
+                         LvpRead(hw, UVD_CGC_CTRL), LvpRead(hw, UVD_CGC_GATE), LvpRead(hw, UVD_SOFT_RESET), LvpRead(hw, UVD_VCPU_CNTL));
                 GuardLog("liverpool: uvd: VM fault ctx1 0x%08X at page 0x%08X client 0x%08X",
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT));
