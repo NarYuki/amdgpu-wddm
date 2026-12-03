@@ -403,7 +403,7 @@ static void Emit3(LVP_UVD* U, ULONGLONG Addr, ULONG Cmd)
     RingPut(U, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(U, Cmd << 1);
 }
 
-#define UVD_PROCESS_VMID 15u     // Liverpool runs applications at VMID 1 only (liverpool_wddm.c); 15 is the decoder's
+#define UVD_PROCESS_VMID 14u     // Liverpool runs applications at VMID 1 only (liverpool_wddm.c); 15 is the decoder's
 
 // VMID of every UVD memory client except the VCPU cache and the ring/IB fetch (those stay in GART, VMID 0):
 // the VMID nibbles of ixUVD_LMI_VMID_INTERNAL (24 bits), INTERNAL2 (32) and INTERNAL3 (16), as linux-psx sets them.
