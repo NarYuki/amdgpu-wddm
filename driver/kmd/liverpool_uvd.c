@@ -15,6 +15,7 @@
 // address patching the kernel owes UVD in VMID 0) is the next step.
 #include "bc250kmd.h"
 #include "liverpool_hw.h"
+#include "liverpool_regs.h"
 #include "liverpool_uvd_job.h"
 #include "paging_window.h"
 
@@ -443,6 +444,13 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                 GuardLog("liverpool: uvd: job %lu timed out: fence %lu RPTR %lu WPTR %lu STATUS 0x%08X", seq,
                          *(volatile ULONG*)u->Fence.Va, LvpRead(hw, UVD_RBC_RB_RPTR), LvpRead(hw, UVD_RBC_RB_WPTR),
                          LvpRead(hw, UVD_STATUS));
+                GuardLog("liverpool: uvd: at the timeout: LMI_STATUS 0x%08X VMID_INTERNAL 0x%08X 0x%08X 0x%08X CACHE_CTRL 0x%08X "
+                         "VM fault ctx0 0x%08X at 0x%08X, ctx1 0x%08X at 0x%08X client 0x%08X",
+                         LvpRead(hw, UVD_LMI_STATUS), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL2),
+                         CtxRead(hw, ixUVD_LMI_VMID_INTERNAL3), CtxRead(hw, ixUVD_LMI_CACHE_CTRL),
+                         LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR),
+                         LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
+                         LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT));
                 break;
             }
             if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 20000) KeStallExecutionProcessor(20);
