@@ -9765,6 +9765,12 @@ static NTSTATUS Bc250WddmResetEngine(_In_ const HANDLE hAdapter, _Inout_ DXGKARG
         wddm->WatchdogFaulted[BC250_WDDM_NODE_COMPUTE] = FALSE;
         wddm->RefusalPending[BC250_WDDM_NODE_COMPUTE] = FALSE;
         if (last == 0) last = (UINT)wddm->SubmittedFence[BC250_WDDM_NODE_COMPUTE];
+        // the reset answers any preemption request (VidSch resubmits what it aborted): a late DMA_PREEMPTED for a
+        // fence this reset aborted is an invalid fence to VidSch (bugcheck 0x119, 1)
+        wddm->PreemptionPending[BC250_WDDM_NODE_COMPUTE] = 0;
+        wddm->CompletionPending[BC250_WDDM_NODE_COMPUTE] = 0;
+        InterlockedExchange(&wddm->LastReportedFence[BC250_WDDM_NODE_COMPUTE], (LONG)last);
+        wddm->LastReportedValid[BC250_WDDM_NODE_COMPUTE] = TRUE;
         KeReleaseSpinLock(&wddm->Lock, irql);
         pResetEngine->LastAbortedFenceId = last;
         GuardLog("wddm: ResetEngine node 2 (UVD): last aborted fence %u", last);
