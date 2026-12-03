@@ -12,6 +12,7 @@
 #include "asic_ip.h"
 #include "bc250_oc.h"
 #include "perf_data.h"
+#include "liverpool_hw.h"
 
 // The sizes dxgkrnl 26100.9974 passes as OutputDataSize (perf_data.h). d3dkmdt.h packs these structures to 1 byte.
 C_ASSERT(sizeof(DXGK_NODE_PERFDATA) == 0x2C);
@@ -31,6 +32,20 @@ static NTSTATUS PerfInputStatus(int Verdict)
 // Windows (Ps4HvDxe) reads it every 3 s for its fan loop and answers VMMCALL 'PS4T' with it in degrees C (-1: none
 // yet). Without that hypervisor the instruction faults; the fault is caught once and the source given up.
 static volatile LONG g_LiverpoolTempGone;
+
+// First choice: the GPU's own sensor, ci_dpm's ci_get_temp - CG_MULT_THERMAL_STATUS.CTF_TEMP (bits 17:9, degrees C)
+// in SMC space (SMC_IND_INDEX_0 / DATA_0, reads only; the UVD bring-up read this space without trouble).
+static int LiverpoolSensor(BC250_DEVICE* Device, unsigned* Celsius)
+{
+    LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;
+    ULONG v;
+    if (hw == NULL) return 0;
+    LvpWrite(hw, 0x80u, 0xC0300014u);
+    v = (LvpRead(hw, 0x81u) >> 9) & 0x1FFu;
+    if (v < 10 || v > 125) return 0;
+    *Celsius = v;
+    return 1;
+}
 
 static int LiverpoolTemperature(unsigned* Celsius)
 {
@@ -82,7 +97,7 @@ static void PerfSources(BC250_DEVICE* Device, BC250_PERF_SOURCES* S)
     }
     if (Device->Liverpool) {
         unsigned c;
-        if (LiverpoolTemperature(&c)) {
+        if (LiverpoolSensor(Device, &c) || LiverpoolTemperature(&c)) {
             S->TemperatureValid = 1;
             S->TemperatureMc = c * 1000u;
         }
