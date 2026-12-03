@@ -440,8 +440,13 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
             return STATUS_INVALID_PARAMETER;
     }
     if (processVm && (ContextRoot == 0 || (ContextRoot & 0xFFFull) || Job->FenceVa == 0 || (Job->FenceVa & 3) ||
-                      Job->FenceCpu == 0 || (Job->FenceCpu & 3)))
+                      Job->FenceCpu == 0 || (Job->FenceCpu & 3))) {
+        static volatile LONG notes;
+        if (InterlockedIncrement(&notes) <= 4)
+            GuardLog("liverpool: uvd: process-VM job refused: root 0x%llX fence VA 0x%llX CPU 0x%llX (pid %lu)", ContextRoot,
+                     Job->FenceVa, Job->FenceCpu, HandleToULong(PsGetCurrentProcessId()));
         return STATUS_INVALID_PARAMETER;
+    }
     RtlZeroMemory(mdl, sizeof(mdl));
     ExAcquireFastMutex(&g_UvdLock);
     hw = g_UvdHw;
