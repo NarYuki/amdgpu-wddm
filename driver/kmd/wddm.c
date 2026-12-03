@@ -1370,6 +1370,28 @@ ULONGLONG WddmContextRoot(_In_opt_ HANDLE hContext)
     return context != NULL ? context->RootPhysical : 0;
 }
 
+// ps4: the root page table a device's contexts run under (every context of a process shares one GPU VA space), for an
+// escape that names only the device. 0 when no context of the device has a root yet.
+ULONGLONG WddmDeviceRoot(_In_ HANDLE hAdapter, _In_opt_ HANDLE hDevice)
+{
+    BC250_WDDM* wddm = WddmOf(hAdapter);
+    ULONGLONG root = 0;
+    KIRQL irql;
+    LIST_ENTRY* link;
+
+    if (wddm == NULL || hDevice == NULL) return 0;
+    KeAcquireSpinLock(&wddm->Lock, &irql);
+    for (link = wddm->Objects.Flink; link != &wddm->Objects; link = link->Flink) {
+        BC250_WDDM_OBJECT* o = CONTAINING_RECORD(link, BC250_WDDM_OBJECT, Link);
+        if (o->Magic == BC250_WDDM_MAGIC_CONTEXT && o->OwnerDevice == hDevice && o->RootPhysical != 0) {
+            root = o->RootPhysical;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&wddm->Lock, irql);
+    return root;
+}
+
 BC250_AMD_IDENTITY_PROCESS* WddmProcessIdentity(_In_opt_ HANDLE KmdProcess)
 {
     BC250_WDDM_OBJECT* object = WddmObject(KmdProcess, BC250_WDDM_MAGIC_PROCESS);
