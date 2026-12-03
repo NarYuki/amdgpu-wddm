@@ -744,9 +744,11 @@ void LiverpoolUvdNodePoll(_Inout_ BC250_DEVICE* Device)
     }
     if (g_UvdNodeOnRing && KeQueryInterruptTime() - g_UvdNodeStartedAt > 20000000ull &&
         InterlockedIncrement(&g_UvdNodeLogs) <= 4)
-        GuardLog("liverpool: uvd node: job fence %u on the ring for 2 s: RPTR %lu WPTR %lu STATUS 0x%08X traps %ld",
+        GuardLog("liverpool: uvd node: job fence %u on the ring for 2 s: RPTR %lu WPTR %lu STATUS 0x%08X traps %ld, IH other %ld "
+                 "last source %ld, MASTINT_EN 0x%08X",
                  g_UvdNodeQueue[g_UvdNodeHead % UVD_NODE_JOBS].Fence, LvpRead(hw, UVD_RBC_RB_RPTR),
-                 LvpRead(hw, UVD_RBC_RB_WPTR), LvpRead(hw, UVD_STATUS), hw->IhUvdTrap);
+                 LvpRead(hw, UVD_RBC_RB_WPTR), LvpRead(hw, UVD_STATUS), hw->IhUvdTrap, hw->IhOther, hw->IhLastSource,
+                 LvpRead(hw, UVD_MASTINT_EN));
     KeReleaseSpinLock(&g_UvdNodeLock, irql);
     for (i = 0; i < n; i++) WddmVideoComplete(Device, done[i]);
 }
