@@ -90,6 +90,7 @@ typedef struct _LVP_UVD {
     LVP_MEM Fence;          // one page: the VCPU writes the sequence number of the last finished job at offset 0
     ULONG Wptr;
     ULONG Seq;
+    ULONG Fault0;           // VM_CONTEXT0_PROTECTION_FAULT_STATUS when the job started
     ULONG WindowPage;       // GART pages for the caller's buffers of one job, rewritten per job
     ULONG WindowPages;
     BOOLEAN Running;
@@ -425,6 +426,7 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
         KeMemoryBarrier();
         LvpGartFlush(hw, 0);
         seq = ++u->Seq;
+        u->Fault0 = LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS);
         for (i = 0; i < Job->CommandCount; i++)
             if (Job->Command[i].Cmd == LVP_UVD_CMD_ENGINE_KICK) { RingPut(u, UVD_PACKET0(UVD_ENGINE_CNTL)); RingPut(u, 1); }
             else Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
@@ -444,11 +446,12 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
                 GuardLog("liverpool: uvd: job %lu timed out: fence %lu RPTR %lu WPTR %lu STATUS 0x%08X", seq,
                          *(volatile ULONG*)u->Fence.Va, LvpRead(hw, UVD_RBC_RB_RPTR), LvpRead(hw, UVD_RBC_RB_WPTR),
                          LvpRead(hw, UVD_STATUS));
-                GuardLog("liverpool: uvd: at the timeout: LMI_STATUS 0x%08X VMID_INTERNAL 0x%08X 0x%08X 0x%08X CACHE_CTRL 0x%08X "
-                         "VM fault ctx0 0x%08X at 0x%08X, ctx1 0x%08X at 0x%08X client 0x%08X",
+                GuardLog("liverpool: uvd: at the timeout: LMI_STATUS 0x%08X VMID_INTERNAL 0x%08X 0x%08X 0x%08X",
                          LvpRead(hw, UVD_LMI_STATUS), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL), CtxRead(hw, ixUVD_LMI_VMID_INTERNAL2),
-                         CtxRead(hw, ixUVD_LMI_VMID_INTERNAL3), CtxRead(hw, ixUVD_LMI_CACHE_CTRL),
-                         LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR),
+                         CtxRead(hw, ixUVD_LMI_VMID_INTERNAL3));
+                GuardLog("liverpool: uvd: VM fault ctx0 0x%08X at page 0x%08X (at start 0x%08X)",
+                         LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT0_PROTECTION_FAULT_ADDR), u->Fault0);
+                GuardLog("liverpool: uvd: VM fault ctx1 0x%08X at page 0x%08X client 0x%08X",
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT));
                 for (i = 0; i < Job->BufferCount; i++)
