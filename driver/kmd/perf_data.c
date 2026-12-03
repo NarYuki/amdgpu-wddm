@@ -41,7 +41,17 @@ static int LiverpoolSensor(BC250_DEVICE* Device, unsigned* Celsius)
     ULONG v;
     if (hw == NULL) return 0;
     LvpWrite(hw, 0x80u, 0xC0300014u);
-    v = (LvpRead(hw, 0x81u) >> 9) & 0x1FFu;
+    {
+        static volatile LONG logged;
+        ULONG raw = LvpRead(hw, 0x81u);
+        if (InterlockedIncrement(&logged) <= 3) {
+            ULONG i, r[4];
+            static const ULONG ix[4] = { 0xC0300010u, 0xC0300014u, 0xC0300024u, 0xC0300080u };
+            for (i = 0; i < 4; i++) { LvpWrite(hw, 0x80u, ix[i]); r[i] = LvpRead(hw, 0x81u); }
+            GuardLog("liverpool: temp: CG_MULT_THERMAL_STATUS 0x%08X; 0x%08X 0x%08X 0x%08X 0x%08X", raw, r[0], r[1], r[2], r[3]);
+        }
+        v = (raw >> 9) & 0x1FFu;
+    }
     if (v < 10 || v > 125) return 0;
     *Celsius = v;
     return 1;
