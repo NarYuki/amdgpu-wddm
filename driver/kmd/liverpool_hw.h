@@ -201,6 +201,7 @@ NTSTATUS LvpUcodeLoad(_Inout_ LVP_HW* Hw);
 // liverpool_uvd.c: the video decoder's bring-up, once at start behind Ps4GpuUvd
 extern volatile LONG g_LiverpoolUvd;
 void LiverpoolUvdTry(_Inout_ LVP_HW* Hw);
+void LiverpoolUvdShutdown(_Inout_ LVP_HW* Hw);
 void LvpUcodeFree(_Inout_ LVP_HW* Hw);
 // Write one validated image into a microcode RAM through its address and data registers, as every loader of
 // this chip does: address 0, the words, then the version into the address register.

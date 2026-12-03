@@ -15,6 +15,8 @@
 // address patching the kernel owes UVD in VMID 0) is the next step.
 #include "bc250kmd.h"
 #include "liverpool_hw.h"
+#include "liverpool_uvd_job.h"
+#include "paging_window.h"
 
 volatile LONG g_LiverpoolUvd = 0;   // Ps4GpuUvd 1: try the bring-up once at start (liverpool_hw.c reads it)
 
@@ -55,6 +57,9 @@ volatile LONG g_LiverpoolUvd = 0;   // Ps4GpuUvd 1: try the bring-up once at sta
 #define UVD_STATUS                      0x3DAFu
 #define UVD_CONTEXT_ID                  0x3DBDu
 #define UVD_NO_OP                       0x3BFFu
+#define UVD_GPCOM_VCPU_CMD              0x3BC3u
+#define UVD_GPCOM_VCPU_DATA0            0x3BC4u
+#define UVD_GPCOM_VCPU_DATA1            0x3BC5u
 #define UVD_UDEC_ADDR_CONFIG            0x3BD3u
 #define UVD_UDEC_DB_ADDR_CONFIG         0x3BD4u
 #define UVD_UDEC_DBW_ADDR_CONFIG        0x3BD5u
@@ -80,8 +85,19 @@ volatile LONG g_LiverpoolUvd = 0;   // Ps4GpuUvd 1: try the bring-up once at sta
 typedef struct _LVP_UVD {
     LVP_MEM Fw;
     LVP_MEM Ring;
+    LVP_MEM Fence;          // one page: the VCPU writes the sequence number of the last finished job at offset 0
     ULONG Wptr;
+    ULONG Seq;
+    ULONG WindowPage;       // GART pages for the caller's buffers of one job, rewritten per job
+    ULONG WindowPages;
+    BOOLEAN Running;
 } LVP_UVD;
+
+#define UVD_WINDOW_PAGES    10240u          // 40 MiB: bitstream, message, feedback, DPB and target of one job
+
+static LVP_UVD g_Uvd;
+static FAST_MUTEX g_UvdLock;
+static LVP_HW* g_UvdHw;
 
 NTSTATUS LvpFwReadNamed(_In_z_ const char* Name, _Out_ LVP_FW* Fw);
 void LvpFwRelease(_Inout_ LVP_FW* Fw);
@@ -240,17 +256,39 @@ static NTSTATUS UvdRingTest(LVP_HW* Hw, LVP_UVD* U)
     return v == 0xDEADBEEFu ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
 }
 
-// One try at start, PASSIVE_LEVEL, after the GART is up. Nothing stays behind: UVD is stopped and the memory freed.
+static void UvdRelease(LVP_HW* Hw, LVP_UVD* U)
+{
+    ULONG i;
+    if (U->WindowPages != 0 && Hw->GartTable != NULL) {
+        for (i = 0; i < U->WindowPages; i++)
+            Hw->GartTable[U->WindowPage + i] = LvpPte((ULONGLONG)Hw->Dummy.Pa.QuadPart, 0);
+        KeMemoryBarrier();
+        if (Hw->GartEnabled) LvpGartFlush(Hw, 0);
+    }
+    U->WindowPages = 0;
+    if (U->Fence.Mapped) LvpGartUnmap(Hw, &U->Fence);
+    if (U->Ring.Mapped) LvpGartUnmap(Hw, &U->Ring);
+    if (U->Fw.Mapped) LvpGartUnmap(Hw, &U->Fw);
+    LvpMemFree(&U->Fence);
+    LvpMemFree(&U->Ring);
+    LvpMemFree(&U->Fw);
+}
+
+// At start, PASSIVE_LEVEL, after the GART is up. Ps4GpuUvd 1: bring UVD up, prove the ring and keep it running for
+// LiverpoolUvdEscape; 2: the old one-shot test (start, ring test, stop).
 void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
 {
-    LVP_UVD u;
+    LVP_UVD* u = &g_Uvd;
     LVP_FW fw;
     NTSTATUS status;
-    ULONG size, offset, ucode;
+    ULONG size, offset, ucode, mode;
 
-    if (InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0) == 0) return;
+    ExInitializeFastMutex(&g_UvdLock);
+    g_UvdHw = NULL;
+    mode = (ULONG)InterlockedCompareExchange(&g_LiverpoolUvd, 0, 0);
+    if (mode == 0) return;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    RtlZeroMemory(&u, sizeof(u));
+    RtlZeroMemory(u, sizeof(*u));
     status = LvpFwReadNamed("liverpool_refresh_uvd.bin", &fw);
     if (!NT_SUCCESS(status)) {
         GuardLog("liverpool: uvd: FAIL liverpool_refresh_uvd.bin not read 0x%08X", (ULONG)status);
@@ -269,27 +307,158 @@ void LiverpoolUvdTry(_Inout_ LVP_HW* Hw)
     }
     GuardLog("liverpool: uvd: firmware %lu bytes, version 0x%08X, ucode %lu bytes at 0x%lX", fw.Bytes,
              LvpLe32(fw.Data + 16), ucode, offset);
-    status = LvpMemAllocate(&u.Fw, UVD_FW_BO_BYTES);
-    if (NT_SUCCESS(status)) status = LvpMemAllocate(&u.Ring, PAGE_SIZE);
+    status = LvpMemAllocate(&u->Fw, UVD_FW_BO_BYTES);
+    if (NT_SUCCESS(status)) status = LvpMemAllocate(&u->Ring, PAGE_SIZE);
+    if (NT_SUCCESS(status)) status = LvpMemAllocate(&u->Fence, PAGE_SIZE);
     if (NT_SUCCESS(status)) {
-        RtlZeroMemory(u.Fw.Va, u.Fw.Bytes);
-        RtlCopyMemory(u.Fw.Va, fw.Data + offset, ucode);
-        RtlZeroMemory(u.Ring.Va, u.Ring.Bytes);
-        status = LvpGartMap(Hw, &u.Fw);
+        RtlZeroMemory(u->Fw.Va, u->Fw.Bytes);
+        RtlCopyMemory(u->Fw.Va, fw.Data + offset, ucode);
+        RtlZeroMemory(u->Ring.Va, u->Ring.Bytes);
+        RtlZeroMemory(u->Fence.Va, u->Fence.Bytes);
+        status = LvpGartMap(Hw, &u->Fw);
     }
-    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &u.Ring);
+    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &u->Ring);
+    if (NT_SUCCESS(status)) status = LvpGartMap(Hw, &u->Fence);
     LvpFwRelease(&fw);
-    if (!NT_SUCCESS(status)) {
-        GuardLog("liverpool: uvd: FAIL memory 0x%08X", (ULONG)status);
-        goto free;
+    // the job window: GART pages only, bump-allocated below the paging window like every driver page
+    if (NT_SUCCESS(status) && mode == 1) {
+        if ((ULONGLONG)(Hw->GartNextPage + UVD_WINDOW_PAGES) * LVP_GPU_PAGE_SIZE > PAGING_DRIVER_GTT_LIMIT) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            u->WindowPage = Hw->GartNextPage;
+            u->WindowPages = UVD_WINDOW_PAGES;
+            Hw->GartNextPage += UVD_WINDOW_PAGES;
+        }
     }
-    GuardLog("liverpool: uvd: firmware buffer at GPU 0x%llX (%lu bytes), ring at 0x%llX", u.Fw.Gpu, u.Fw.Bytes, u.Ring.Gpu);
-    status = UvdStart(Hw, &u);
-    if (NT_SUCCESS(status)) (void)UvdRingTest(Hw, &u);
+    if (!NT_SUCCESS(status)) {
+        GuardLog("liverpool: uvd: FAIL memory 0x%08X (GART pages used %lu)", (ULONG)status, Hw->GartNextPage);
+        UvdRelease(Hw, u);
+        return;
+    }
+    GuardLog("liverpool: uvd: firmware buffer at GPU 0x%llX (%lu bytes), ring at 0x%llX, fence 0x%llX, window %lu pages "
+             "at 0x%llX", u->Fw.Gpu, u->Fw.Bytes, u->Ring.Gpu, u->Fence.Gpu, u->WindowPages,
+             (ULONGLONG)u->WindowPage * LVP_GPU_PAGE_SIZE);
+    status = UvdStart(Hw, u);
+    if (NT_SUCCESS(status)) status = UvdRingTest(Hw, u);
+    if (NT_SUCCESS(status) && mode == 1) {
+        u->Running = TRUE;
+        g_UvdHw = Hw;
+        GuardLog("liverpool: uvd: running, decode jobs accepted");
+        return;
+    }
     UvdStop(Hw);
-free:
-    if (u.Ring.Mapped) LvpGartUnmap(Hw, &u.Ring);
-    if (u.Fw.Mapped) LvpGartUnmap(Hw, &u.Fw);
-    LvpMemFree(&u.Ring);
-    LvpMemFree(&u.Fw);
+    UvdRelease(Hw, u);
+}
+
+void LiverpoolUvdShutdown(_Inout_ LVP_HW* Hw)
+{
+    if (g_UvdHw != Hw || !g_Uvd.Running) return;
+    ExAcquireFastMutex(&g_UvdLock);
+    g_Uvd.Running = FALSE;
+    g_UvdHw = NULL;
+    UvdStop(Hw);
+    UvdRelease(Hw, &g_Uvd);
+    ExReleaseFastMutex(&g_UvdLock);
+}
+
+// One decode job from user mode (LVP_UVD_JOB, liverpool_uvd_job.h): the caller's buffers locked and laid out in the
+// window, the GPCOM commands with their addresses, then the fence (uvd_v5_0_ring_emit_fence) and a wait for it.
+// The buffers are the caller's own memory; the commands can only name addresses inside them, the 256 MiB segment
+// rule of amdgpu_uvd_cs_pass2 holds because the whole window lies below 64 MiB with the firmware.
+static void Emit3(LVP_UVD* U, ULONGLONG Addr, ULONG Cmd)
+{
+    RingPut(U, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(U, (ULONG)Addr);
+    RingPut(U, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(U, (ULONG)(Addr >> 32));
+    RingPut(U, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(U, Cmd << 1);
+}
+
+NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job)
+{
+    LVP_UVD* u = &g_Uvd;
+    LVP_HW* hw;
+    PMDL mdl[LVP_UVD_MAX_BUFFERS];
+    ULONGLONG base[LVP_UVD_MAX_BUFFERS];
+    ULONG i, page, n, seq;
+    NTSTATUS status = STATUS_SUCCESS;
+    LARGE_INTEGER t0, t1, freq;
+
+    if (Job->Version != LVP_UVD_JOB_VERSION || Job->BufferCount > LVP_UVD_MAX_BUFFERS ||
+        Job->CommandCount > LVP_UVD_MAX_COMMANDS)
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < Job->CommandCount; i++) {
+        const LVP_UVD_COMMAND* c = &Job->Command[i];
+        if (c->Buffer >= Job->BufferCount || c->Offset >= Job->Buffer[c->Buffer].Bytes || c->Cmd > 0xFFFFu)
+            return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(mdl, sizeof(mdl));
+    ExAcquireFastMutex(&g_UvdLock);
+    hw = g_UvdHw;
+    if (hw == NULL || !u->Running) { ExReleaseFastMutex(&g_UvdLock); return STATUS_DEVICE_NOT_READY; }
+    page = 0;
+    for (i = 0; i < Job->BufferCount && NT_SUCCESS(status); i++) {
+        const ULONGLONG va = Job->Buffer[i].Address;
+        const ULONG bytes = Job->Buffer[i].Bytes;
+        PPFN_NUMBER pfn;
+        ULONG k;
+        if (bytes == 0 || va == 0) { status = STATUS_INVALID_PARAMETER; break; }
+        mdl[i] = IoAllocateMdl((PVOID)(ULONG_PTR)va, bytes, FALSE, FALSE, NULL);
+        if (mdl[i] == NULL) { status = STATUS_INSUFFICIENT_RESOURCES; break; }
+        __try {
+            MmProbeAndLockPages(mdl[i], UserMode, IoModifyAccess);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            IoFreeMdl(mdl[i]); mdl[i] = NULL;
+            status = STATUS_ACCESS_VIOLATION;
+            break;
+        }
+        n = ADDRESS_AND_SIZE_TO_SPAN_PAGES((PVOID)(ULONG_PTR)va, bytes);
+        if (page + n > u->WindowPages) { status = STATUS_INSUFFICIENT_RESOURCES; break; }
+        pfn = MmGetMdlPfnArray(mdl[i]);
+        for (k = 0; k < n; k++)
+            hw->GartTable[u->WindowPage + page + k] = LvpPte((ULONGLONG)pfn[k] << PAGE_SHIFT, LVP_PTE_FLAGS_SYSTEM);
+        base[i] = (ULONGLONG)(u->WindowPage + page) * LVP_GPU_PAGE_SIZE + (va & (PAGE_SIZE - 1));
+        page += n;
+    }
+    if (NT_SUCCESS(status)) {
+        KeMemoryBarrier();
+        LvpGartFlush(hw, 0);
+        seq = ++u->Seq;
+        for (i = 0; i < Job->CommandCount; i++)
+            Emit3(u, base[Job->Command[i].Buffer] + Job->Command[i].Offset, Job->Command[i].Cmd);
+        // uvd_v5_0_ring_emit_fence
+        RingPut(u, UVD_PACKET0(UVD_CONTEXT_ID)); RingPut(u, seq);
+        Emit3(u, u->Fence.Gpu, 0);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA0)); RingPut(u, 0);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_DATA1)); RingPut(u, 0);
+        RingPut(u, UVD_PACKET0(UVD_GPCOM_VCPU_CMD));   RingPut(u, 2);
+        RingCommit(hw, u);
+        t0 = KeQueryPerformanceCounter(&freq);
+        for (;;) {
+            if (*(volatile ULONG*)u->Fence.Va == seq) break;
+            t1 = KeQueryPerformanceCounter(NULL);
+            if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000 / (ULONGLONG)freq.QuadPart > (Job->TimeoutMs ? Job->TimeoutMs : 1000)) {
+                status = STATUS_IO_TIMEOUT;
+                GuardLog("liverpool: uvd: job %lu timed out: fence %lu RPTR %lu WPTR %lu STATUS 0x%08X", seq,
+                         *(volatile ULONG*)u->Fence.Va, LvpRead(hw, UVD_RBC_RB_RPTR), LvpRead(hw, UVD_RBC_RB_WPTR),
+                         LvpRead(hw, UVD_STATUS));
+                break;
+            }
+            if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 20000) KeStallExecutionProcessor(20);
+            else Delay(500);
+        }
+        t1 = KeQueryPerformanceCounter(NULL);
+        Job->Microseconds = (ULONG)((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart);
+        Job->Fence = *(volatile ULONG*)u->Fence.Va;
+    }
+    // back to the dummy page before the caller's pages are unlocked
+    for (i = 0; i < page; i++) hw->GartTable[u->WindowPage + i] = LvpPte((ULONGLONG)hw->Dummy.Pa.QuadPart, 0);
+    KeMemoryBarrier();
+    LvpGartFlush(hw, 0);
+    for (i = 0; i < LVP_UVD_MAX_BUFFERS; i++) {
+        if (mdl[i] == NULL) continue;
+        if (mdl[i]->MdlFlags & MDL_PAGES_LOCKED) MmUnlockPages(mdl[i]);
+        IoFreeMdl(mdl[i]);
+    }
+    ExReleaseFastMutex(&g_UvdLock);
+    Job->Status = (LONG)status;
+    return STATUS_SUCCESS;
 }

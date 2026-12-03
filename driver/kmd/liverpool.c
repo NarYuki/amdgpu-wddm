@@ -603,6 +603,7 @@ NTSTATUS LiverpoolStopDevice(_Inout_ BC250_DEVICE* Device)
     // The display registers are not part of any of it.
     LiverpoolFlipToFirmware(Device);    // the page flip's one register goes back before the primary's memory does
     if (Device->Wddm != NULL) WddmStop(Device);
+    if (Device->LiverpoolHw != NULL) LiverpoolUvdShutdown((LVP_HW*)Device->LiverpoolHw);
     if (Device->Gfx != NULL) GfxLiverpoolStop(Device);
     Device->FullWddm = FALSE;
     LiverpoolStageStop(Device);
