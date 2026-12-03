@@ -1420,7 +1420,12 @@ ULONGLONG WddmProcessRoot(_In_ HANDLE hAdapter, ULONGLONG Va)
     for (i = 0; i < count; i++) {
         ULONGLONG phys = 0;
         BOOLEAN sys = FALSE;
-        if (Va == 0 || VidMmTranslate(roots[i], Va, &phys, &sys)) return roots[i];
+        const BOOLEAN ok = Va != 0 && VidMmTranslate(roots[i], Va, &phys, &sys);
+        static volatile LONG notes;
+        if (InterlockedIncrement(&notes) <= 24)
+            GuardLog("wddm: process root candidate %lu/%lu 0x%llX: VA 0x%llX %s 0x%llX (pid %lu)", i + 1, count, roots[i], Va,
+                     ok ? "maps to" : "not mapped", phys, HandleToULong(me));
+        if (ok) return roots[i];
     }
     return 0;
 }
