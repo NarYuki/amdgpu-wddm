@@ -562,6 +562,7 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     if (LiverpoolFullTable()) {
         status = LiverpoolStartFull(Device, message);
         if (!NT_SUCCESS(status)) goto failed;
+        if (Device->LiverpoolHw != NULL) LiverpoolUvdTry((LVP_HW*)Device->LiverpoolHw);
     }
 
     InterlockedExchange(&Device->RetainedPowerPhase, BC250_POWER_ACTIVE);

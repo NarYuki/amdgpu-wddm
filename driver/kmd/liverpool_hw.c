@@ -481,6 +481,9 @@ void LiverpoolStagePrepare(_Inout_ BC250_DEVICE* Device)
             InterlockedExchange(&g_LiverpoolSubWindowCopy, !NT_SUCCESS(ReadValue(key, L"Ps4GpuSubWindowCopy", &perf)) || perf != 0);
             perf = 1;
             InterlockedExchange(&g_LiverpoolPageFlip, !NT_SUCCESS(ReadValue(key, L"Ps4GpuPageFlip", &perf)) || perf != 0);
+            // Ps4GpuUvd 1: bring the video decoder up once at start, ring test, stop (liverpool_uvd.c). Off by default.
+            perf = 0;
+            InterlockedExchange(&g_LiverpoolUvd, NT_SUCCESS(ReadValue(key, L"Ps4GpuUvd", &perf)) && perf != 0);
             // Ps4GpuVramLimitMB: the local memory segment ends there (wddm.c g_VramLimitBytes). 0 or absent: all of it.
             perf = 0;
             InterlockedExchange(&g_LiverpoolVramLimitMb, NT_SUCCESS(ReadValue(key, L"Ps4GpuVramLimitMB", &perf)) ? (LONG)perf : 0);

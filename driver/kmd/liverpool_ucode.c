@@ -15,7 +15,7 @@
 #include "bc250kmd.h"
 #include "liverpool_hw.h"
 
-static NTSTATUS FwReadFile(HANDLE Directory, _In_z_ const char* Name, _Out_ LVP_FW* Fw)
+static NTSTATUS FwReadFile(HANDLE Directory, _In_z_ const char* Name, _Out_ LVP_FW* Fw, ULONG MaxBytes)
 {
     WCHAR path[32];
     UNICODE_STRING unicode;
@@ -41,7 +41,7 @@ static NTSTATUS FwReadFile(HANDLE Directory, _In_z_ const char* Name, _Out_ LVP_
     status = ZwQueryInformationFile(file, &io, &tag, sizeof(tag), FileAttributeTagInformation);
     if (NT_SUCCESS(status) && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) status = STATUS_REPARSE_POINT_ENCOUNTERED;
     if (NT_SUCCESS(status)) status = ZwQueryInformationFile(file, &io, &info, sizeof(info), FileStandardInformation);
-    if (NT_SUCCESS(status) && (info.EndOfFile.QuadPart <= 0 || info.EndOfFile.QuadPart > LVP_FW_MAX_BYTES))
+    if (NT_SUCCESS(status) && (info.EndOfFile.QuadPart <= 0 || info.EndOfFile.QuadPart > MaxBytes))
         status = STATUS_FILE_TOO_LARGE;
     if (NT_SUCCESS(status)) {
         Fw->Data = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)info.EndOfFile.QuadPart, LVP_TAG);
@@ -78,7 +78,7 @@ NTSTATUS LvpUcodeLoad(_Inout_ LVP_HW* Hw)
     for (i = 0; i < LVP_FW_COUNT && NT_SUCCESS(status); i++) {
         LVP_FW* fw = &Hw->Fw[i];
         int check;
-        status = FwReadFile(directory, LvpFwName(i), fw);
+        status = FwReadFile(directory, LvpFwName(i), fw, LVP_FW_MAX_BYTES);
         if (!NT_SUCCESS(status)) {
             GuardLog("liverpool: ucode: FAIL %s not read 0x%08X", LvpFwName(i), (ULONG)status);
             break;
@@ -109,4 +109,18 @@ void LvpUcodeWrite(_In_ LVP_HW* Hw, _In_ const LVP_FW* Fw, ULONG AddrReg, ULONG 
     LvpWrite(Hw, AddrReg, 0);
     for (i = 0; i < Fw->Info.Words; i++, word += 4) LvpWrite(Hw, DataReg, LvpLe32(word));
     LvpWrite(Hw, AddrReg, Fw->Info.Version);
+}
+
+// A firmware file of this directory by name, outside the eight of stage 1 (the video decoder's, liverpool_uvd.c).
+NTSTATUS LvpFwReadNamed(_In_z_ const char* Name, _Out_ LVP_FW* Fw)
+{
+    const HANDLE directory = PspFirmwareDirectory();
+    if (directory == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    return FwReadFile(directory, Name, Fw, 0x100000u);   // the video decoder's image is 307 KiB
+}
+
+void LvpFwRelease(_Inout_ LVP_FW* Fw)
+{
+    if (Fw->Data != NULL) ExFreePoolWithTag(Fw->Data, LVP_TAG);
+    RtlZeroMemory(Fw, sizeof(*Fw));
 }
