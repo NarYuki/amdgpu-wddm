@@ -571,8 +571,14 @@ NTSTATUS LiverpoolUvdEscape(_Inout_ LVP_UVD_JOB* Job, ULONGLONG ContextRoot)
                 GuardLog("liverpool: uvd: VM fault ctx1 0x%08X at page 0x%08X client 0x%08X",
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR),
                          LvpRead(hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT));
-                for (i = 0; i < Job->BufferCount; i++)
-                    GuardLog("liverpool: uvd:   buffer %lu at GPU 0x%llX, %lu bytes", i, base[i], Job->Buffer[i].Bytes);
+                for (i = 0; i < Job->BufferCount; i++) {
+                    ULONGLONG phys = 0;
+                    BOOLEAN sys = FALSE, ok = processVm ? VidMmTranslate(ContextRoot, base[i], &phys, &sys) : FALSE;
+                    GuardLog("liverpool: uvd:   buffer %lu at GPU 0x%llX, %lu bytes: %s 0x%llX%s", i, base[i], Job->Buffer[i].Bytes,
+                             ok ? "maps to" : "no mapping", phys, ok ? (sys ? " (system)" : " (local)") : "");
+                }
+                if (processVm) GuardLog("liverpool: uvd:   root 0x%llX, VMID 15 base 0x%08X, CNTL 0x%08X", ContextRoot,
+                                        LvpRead(hw, LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + 7), LvpRead(hw, LVP_mmVM_CONTEXT1_CNTL));
                 break;
             }
             if ((ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000 / (ULONGLONG)freq.QuadPart < 20000) KeStallExecutionProcessor(20);
