@@ -1393,27 +1393,36 @@ ULONGLONG WddmDeviceRoot(_In_ HANDLE hAdapter, _In_opt_ HANDLE hDevice)
     return root;
 }
 
-// ps4: the root page table of the calling process (an escape runs in its caller's context): a context with a root of
-// a device that this process created. Every device of a process shares the process's GPU VA space.
-ULONGLONG WddmProcessRoot(_In_ HANDLE hAdapter)
+// ps4: the root page table of the calling process (an escape runs in its caller's context) under which Va is mapped:
+// the roots of the contexts of devices this process created, the first that translates Va. A process can hold more
+// than one GPU VA space (one per device here), so the address decides.
+ULONGLONG WddmProcessRoot(_In_ HANDLE hAdapter, ULONGLONG Va)
 {
     BC250_WDDM* wddm = WddmOf(hAdapter);
     const HANDLE me = PsGetCurrentProcessId();
-    ULONGLONG root = 0;
+    ULONGLONG roots[16];
+    ULONG count = 0, i, j;
     KIRQL irql;
     LIST_ENTRY* link;
 
     if (wddm == NULL) return 0;
     KeAcquireSpinLock(&wddm->Lock, &irql);
-    for (link = wddm->Objects.Flink; link != &wddm->Objects && root == 0; link = link->Flink) {
+    for (link = wddm->Objects.Flink; link != &wddm->Objects && count < 16; link = link->Flink) {
         BC250_WDDM_OBJECT* o = CONTAINING_RECORD(link, BC250_WDDM_OBJECT, Link);
         BC250_WDDM_OBJECT* dev;
         if (o->Magic != BC250_WDDM_MAGIC_CONTEXT || o->RootPhysical == 0) continue;
         dev = WddmObject(o->OwnerDevice, BC250_WDDM_MAGIC_DEVICE);
-        if (dev != NULL && dev->CreatorProcess == me) root = o->RootPhysical;
+        if (dev == NULL || dev->CreatorProcess != me) continue;
+        for (j = 0; j < count && roots[j] != o->RootPhysical; j++) {}
+        if (j == count) roots[count++] = o->RootPhysical;
     }
     KeReleaseSpinLock(&wddm->Lock, irql);
-    return root;
+    for (i = 0; i < count; i++) {
+        ULONGLONG phys = 0;
+        BOOLEAN sys = FALSE;
+        if (Va == 0 || VidMmTranslate(roots[i], Va, &phys, &sys)) return roots[i];
+    }
+    return 0;
 }
 
 BC250_AMD_IDENTITY_PROCESS* WddmProcessIdentity(_In_opt_ HANDLE KmdProcess)
