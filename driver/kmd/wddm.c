@@ -7170,8 +7170,21 @@ static int WddmCreateResource(void* Context)
 
 static const BC250_CREATE_OPS g_WddmCreateOps = { WddmCreateAdmit, WddmCreateSlot, WddmCreateFree, WddmCreateResource };
 
+static NTSTATUS Bc250WddmCreateAllocationImpl(_In_ const HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOCATION* pCreateAllocation);
+// ps4: every refused CreateAllocation, with what was asked (the D3D9 primary refusal had no line)
 static DXGKDDI_CREATEALLOCATION Bc250WddmCreateAllocation;
 static NTSTATUS Bc250WddmCreateAllocation(_In_ const HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOCATION* pCreateAllocation)
+{
+    NTSTATUS status = Bc250WddmCreateAllocationImpl(hAdapter, pCreateAllocation);
+    if (!NT_SUCCESS(status) && pCreateAllocation != NULL)
+        GuardLog("wddm: CreateAllocation REFUSED 0x%08X: %u allocations, flags 0x%08X, resource private %u, first private %u",
+                 status, pCreateAllocation->NumAllocations, pCreateAllocation->Flags.Value,
+                 pCreateAllocation->PrivateDriverDataSize,
+                 pCreateAllocation->NumAllocations ? pCreateAllocation->pAllocationInfo[0].PrivateDriverDataSize : 0);
+    return status;
+}
+
+static NTSTATUS Bc250WddmCreateAllocationImpl(_In_ const HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOCATION* pCreateAllocation)
 {
     BC250_CREATE_CALL call;
     BC250_WDDM* wddm = WddmOf(hAdapter);
