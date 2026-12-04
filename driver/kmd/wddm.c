@@ -6200,7 +6200,16 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
         if (QueryAdapterInfo->OutputDataSize < sizeof(DXGKARG_HISTORYBUFFERPRECISION)) { status = STATUS_BUFFER_TOO_SMALL; break; }
         ((DXGKARG_HISTORYBUFFERPRECISION*)QueryAdapterInfo->pOutputData)->PrecisionBits =
             (wddm != NULL && wddm->OsBuildNumber != 0 && wddm->OsBuildNumber < 22000) ? 64 : 0;   // EXPERIMENT (Windows 10)
-        GuardLog("wddm: history buffer precision asked, out %u", QueryAdapterInfo->OutputDataSize);
+        {
+            PVOID frames[12]; PVOID base; USHORT n, k;
+            n = RtlCaptureStackBackTrace(0, 12, frames, NULL);
+            for (k = 0; k < n; k++) {
+                base = NULL;
+                RtlPcToFileHeader(frames[k], &base);
+                GuardLog("wddm: history precision caller %u: base %p +0x%IX", k, base,
+                         base ? (ULONG_PTR)frames[k] - (ULONG_PTR)base : (ULONG_PTR)frames[k]);
+            }
+        }
         status = STATUS_SUCCESS;
         break;
     case DXGKQAITYPE_UMDRIVERPRIVATE:
