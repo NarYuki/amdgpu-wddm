@@ -30,6 +30,9 @@ typedef unsigned int LVP_U32;
 #define LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH  0x1A07u
 #define LVP_mmGRPH_UPDATE                        0x1A11u     // read only here
 #define LVP_mmGRPH_FLIP_CONTROL                  0x1A12u
+#define LVP_mmGRPH_SWAP_CNTL                     0x1A03u     // dce_8_0_d.h: which stored channel feeds red, green, blue
+#define LVP_GRPH_SWAP_CROSSBAR_MASK              0x00000330u // GRPH_RED_CROSSBAR (5:4), GRPH_BLUE_CROSSBAR (9:8)
+#define LVP_GRPH_SWAP_RED_BLUE                   0x00000220u // red from B, blue from R (cikd.h GRPH_RED_SEL_B, GRPH_BLUE_SEL_R)
 #define LVP_GRPH_SURFACE_UPDATE_PENDING          0x00000004u
 #define LVP_GRPH_UPDATE_LOCK                     0x00010000u
 static __inline int LvpWriteAllowed(LVP_U32 Reg)
@@ -41,6 +44,8 @@ static __inline int LvpWriteAllowed(LVP_U32 Reg)
     // GRPH_PITCH, not GRPH_CONTROL: a surface that needs either is shown by the copy instead.
     if (Reg == LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS || Reg == LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH ||
         Reg == LVP_mmGRPH_FLIP_CONTROL) return 1;
+    // The crossbar of the same plane: an R8G8B8A8 primary is scanned out as it is (LiverpoolFlipTo).
+    if (Reg == LVP_mmGRPH_SWAP_CNTL) return 1;
     if (Reg >= 0x1600u && Reg <= 0x1FFFu) return 0;     // DCE: PLL, audio, DCP, GRPH, LB, SCL, CRTC, FMT, DIG, AUX
     if (Reg >= 0x4000u && Reg <= 0x4FFFu) return 0;     // DCE, second bank
     if (Reg == LVP_mmMC_VM_FB_LOCATION || Reg == LVP_mmMC_VM_FB_OFFSET) return 0;

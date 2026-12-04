@@ -342,7 +342,20 @@ ULONGLONG LiverpoolFlipScanned(void)
 }
 
 // FALSE: not flipped (the caller shows the surface by the copy into the firmware's surface instead).
-BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc)
+// SwapRedBlue: the surface stores R8G8B8A8 (ABGR8888 in plane terms), the firmware's surface B8G8R8A8. The CRTC
+// reads either: its crossbar picks which stored channel feeds red and blue (Linux: atombios_crtc.c, XBGR8888), so
+// such a primary is scanned out as it is - no conversion pass, on no processor.
+static volatile LONG g_LvpFlipSwap = -1;        // the crossbar this driver wrote last: 0 straight, 1 red/blue; -1 none
+static ULONG g_LvpFlipFirmwareSwap;
+
+static void LvpFlipSwapWrite(_In_ LVP_HW* Hw, LONG Swap)
+{
+    if (InterlockedExchange(&g_LvpFlipSwap, Swap) == Swap) return;
+    LvpWrite(Hw, LVP_mmGRPH_SWAP_CNTL, (g_LvpFlipFirmwareSwap & ~LVP_GRPH_SWAP_CROSSBAR_MASK) |
+                                           (Swap ? LVP_GRPH_SWAP_RED_BLUE : (g_LvpFlipFirmwareSwap & LVP_GRPH_SWAP_CROSSBAR_MASK)));
+}
+
+BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc, BOOLEAN SwapRedBlue)
 {
     LVP_HW* hw = Hw(Device);
 
@@ -353,6 +366,7 @@ BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc)
         const ULONG update = LvpRead(hw, LVP_mmGRPH_UPDATE);
         g_LvpFlipFirmwareLow = LvpRead(hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS);
         g_LvpFlipFirmwareHigh = LvpRead(hw, LVP_mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH);
+        g_LvpFlipFirmwareSwap = LvpRead(hw, LVP_mmGRPH_SWAP_CNTL);
         // A firmware that left the update lock on would never take a flip: stay with the copy.
         if (update == 0xFFFFFFFFu || (update & LVP_GRPH_UPDATE_LOCK) != 0 || g_LvpFlipFirmwareLow == 0xFFFFFFFFu) {
             InterlockedExchange(&g_LvpFlipRefused, 1);
@@ -365,6 +379,7 @@ BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc)
         }
     }
     if (g_LvpFlipRefused) return FALSE;
+    LvpFlipSwapWrite(hw, SwapRedBlue ? 1 : 0);
     if ((ULONGLONG)InterlockedExchange64(&g_LvpScanCard, (LONG64)CardMc) != CardMc) {
         LvpFlipWrite(hw, (ULONG)(CardMc >> 32), (ULONG)CardMc);
         InterlockedIncrement(&g_LvpFlipCount);
@@ -380,6 +395,7 @@ void LiverpoolFlipToFirmware(_Inout_ BC250_DEVICE* Device)
 
     if (hw == NULL || hw->Mmio == NULL || !g_LvpFlipFirmwareSaved || g_LvpFlipRefused) return;
     if (InterlockedExchange64(&g_LvpScanCard, 0) == 0) return;
+    LvpFlipSwapWrite(hw, 0);                    // the firmware's surface is B8G8R8A8
     LvpFlipWrite(hw, g_LvpFlipFirmwareHigh, g_LvpFlipFirmwareLow);
 }
 

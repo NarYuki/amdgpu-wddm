@@ -10802,7 +10802,9 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
         InterlockedIncrement(&g_LvpFlipCopySkips);
         goto out;
     }
-    // SDMA1 when the rows line up (same pitch, same byte order); the CPU only as the fallback (about 3 MB/s).
+    // On the GPU or not at all: SDMA1 copies the rows when they line up with the firmware's surface (same pitch, same
+    // byte order). A surface that does not is shown by the page flip (WddmLiverpoolFlipProgram: the CRTC scans it out,
+    // red and blue crossed for R8G8B8A8); there is no copy through the processor.
     if (!swap && pitch == post->Pitch && bytes <= 0xFFFFFFFFull &&
         (ULONGLONG)post->PhysicAddress.QuadPart >= (ULONGLONG)device->VramPhysical.QuadPart &&
         LiverpoolFrameCopy(device, (ULONGLONG)card,
@@ -10811,15 +10813,8 @@ static VOID WddmLiverpoolFlipCopyWork(_In_ PVOID Parameter)
         y = rows;
         goto copied;
     }
-    at.QuadPart = (LONGLONG)physical;
-    map = (const UCHAR*)VramMapCpuRange(device, at, bytes, PAGE_READONLY);
-    if (map == NULL) { InterlockedIncrement(&g_LvpFlipCopySkips); goto out; }
-    for (y = 0; y < rows; y++) {
-        const SIZE_T to = (SIZE_T)y * post->Pitch;
-        if (to + (SIZE_T)post->Width * 4 > framebufferLength) break;
-        WddmCopyColorRow(framebuffer + to, map + (SIZE_T)y * pitch, (SIZE_T)post->Width * 4, swap);
-    }
-    MmUnmapIoSpace((PVOID)map, bytes);
+    InterlockedIncrement(&g_LvpFlipCopySkips);
+    goto out;
 copied:
     {
         const LONG ms = (LONG)((KeQueryInterruptTime() - start) / 10000ull);
@@ -10844,10 +10839,10 @@ static void WddmLiverpoolFlipProgram(_Inout_ BC250_DEVICE* Device, _In_ BC250_WD
     const ULONGLONG bytes = (ULONGLONG)pitch * post->Height;
     ULONGLONG physical = 0;
 
-    if (card != 0 && post->Width != 0 && Wddm->PrimaryPlaneFormat < BC250_PLANE_FORMAT_ABGR8888 && pitch == post->Pitch &&
+    if (card != 0 && post->Width != 0 && Wddm->PrimaryPlaneFormat <= BC250_PLANE_FORMAT_ABGR8888 && pitch == post->Pitch &&
         DcnTranslateCardAddress(card, Device->VramMcBase, (ULONGLONG)Device->VramPhysical.QuadPart, Device->VramLength, &physical) &&
         bytes <= Device->VramLength && physical - (ULONGLONG)Device->VramPhysical.QuadPart <= Device->VramLength - bytes &&
-        LiverpoolFlipTo(Device, card))
+        LiverpoolFlipTo(Device, card, (BOOLEAN)(Wddm->PrimaryPlaneFormat == BC250_PLANE_FORMAT_ABGR8888)))
         return;
     LiverpoolFlipToFirmware(Device);
 }

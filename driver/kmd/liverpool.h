@@ -111,7 +111,7 @@ NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) P
 BOOLEAN LiverpoolAdapterSample(_In_ const BC250_DEVICE* Device, _Out_writes_(8) unsigned* Value);
 BOOLEAN LiverpoolSdmaRecover(_Inout_ BC250_DEVICE* Device);
 // A VRAM-to-VRAM copy of MC addresses on SDMA1, waited for (PASSIVE_LEVEL). FALSE: not done, copy by CPU.
-BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc);
+BOOLEAN LiverpoolFlipTo(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc, BOOLEAN SwapRedBlue);
 void LiverpoolFlipToFirmware(_Inout_ BC250_DEVICE* Device);
 BOOLEAN LiverpoolFlipPending(_Inout_ BC250_DEVICE* Device, ULONGLONG CardMc);
 ULONGLONG LiverpoolFlipScanned(void);
