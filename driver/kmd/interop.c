@@ -319,9 +319,8 @@ void InteropStart(BC250_DEVICE* Device, _Out_ BOOLEAN* GpuPresent, _Out_ BOOLEAN
     InteropUnlock(s);
 
     *GpuPresent = (d.effective & BC250_INTEROP_BLIT) != 0;
-    // Liverpool: the GPU present's IB (a kernel-mode context's DMA buffer on node 0) does not complete there yet
-    // (measured 2026-12-04: fence never signalled, ResetEngine loop). Closed until the Liverpool submit runs it.
-    if (Device->Liverpool) *GpuPresent = FALSE;
+    // Liverpool: the GPU present runs on node 0 (gfx.c admits the driver's own GCN2 DMA buffers there). Closed, CDD
+    // drew every windowed present into DWM's surface with the CPU from VRAM (640x480: 28 ms).
     *CddInterop = (d.effective & BC250_INTEROP_CDD) != 0;
     if (d.persist_close)
         GuardLog("interop: the last boot died with the GPU DWM path in use (marker of boot %lu, this boot %lu): "

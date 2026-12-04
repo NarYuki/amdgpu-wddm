@@ -2296,7 +2296,10 @@ NTSTATUS GfxSubmitIb(_Inout_ BC250_DEVICE* Device, ULONG Vmid, ULONGLONG RootPhy
         gfx = GfxAccessAcquire(Device);
         if (gfx == NULL) return STATUS_DEVICE_NOT_READY;
         if (!GfxSubmitArmed(gfx)) status = STATUS_ACCESS_DENIED;
-        else if (Identity == NULL || !(Identity->ContextFlags & BC250_PJ_CTX_UMD)) status = STATUS_ACCESS_DENIED;
+        // The driver's own DMA buffers (the GPU present) hold GCN2 packets once gfx_copy.c was told the engine
+        // generation (Bc250GfxSetGcn2 at WddmStart); before that they would be GFX10's and stay refused.
+        else if (Identity == NULL || (!(Identity->ContextFlags & BC250_PJ_CTX_UMD) && !Bc250GfxIsGcn2()))
+            status = STATUS_ACCESS_DENIED;
         else status = LiverpoolNode0Submit(Device, RootPhysical, GpuAddress, SizeBytes, Seq);
         if (NT_SUCCESS(status)) {
             gfx->SubmitSeq = *Seq;
