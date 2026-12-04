@@ -6198,7 +6198,9 @@ static NTSTATUS Bc250WddmQueryAdapterInfo(_In_ const HANDLE hAdapter, _In_ const
         // ASSUMPTION: zero bits is how a driver without a GPU timestamp counter says it has none. Nothing in the
         // documentation names a floor, and FormatHistoryBuffer logs it if dxgkrnl asks anyway.
         if (QueryAdapterInfo->OutputDataSize < sizeof(DXGKARG_HISTORYBUFFERPRECISION)) { status = STATUS_BUFFER_TOO_SMALL; break; }
-        ((DXGKARG_HISTORYBUFFERPRECISION*)QueryAdapterInfo->pOutputData)->PrecisionBits = 0;
+        ((DXGKARG_HISTORYBUFFERPRECISION*)QueryAdapterInfo->pOutputData)->PrecisionBits =
+            (wddm != NULL && wddm->OsBuildNumber != 0 && wddm->OsBuildNumber < 22000) ? 64 : 0;   // EXPERIMENT (Windows 10)
+        GuardLog("wddm: history buffer precision asked, out %u", QueryAdapterInfo->OutputDataSize);
         status = STATUS_SUCCESS;
         break;
     case DXGKQAITYPE_UMDRIVERPRIVATE:
