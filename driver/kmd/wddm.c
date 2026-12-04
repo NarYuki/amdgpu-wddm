@@ -11951,8 +11951,26 @@ static NTSTATUS Bc250WddmRenderKm(_In_ const HANDLE hContext, _Inout_ DXGKARG_RE
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS Bc250WddmPresentImpl(_In_ const HANDLE hContext, _Inout_ DXGKARG_PRESENT* pPresent);
+// ps4: every 60th Present: its flags, context, DMA buffer and result (which route the presents of a running
+// application take after the first eight that the DDI's own lines show)
 static DXGKDDI_PRESENT Bc250WddmPresent;
 static NTSTATUS Bc250WddmPresent(_In_ const HANDLE hContext, _Inout_ DXGKARG_PRESENT* pPresent)
+{
+    static volatile LONG calls;
+    const ULONG flags = pPresent ? pPresent->Flags.Value : 0;
+    const UINT dma = pPresent ? pPresent->DmaSize : 0;
+    const LONG64 t0 = (LONG64)KeQueryInterruptTime();
+    NTSTATUS status = Bc250WddmPresentImpl(hContext, pPresent);
+    const LONG n = InterlockedIncrement(&calls);
+    if (n % 60 == 0)
+        GuardLog("wddm: Present #%ld flags 0x%08X context %p dma %u -> %u, status 0x%08X, %lld us", n, flags, hContext,
+                 dma, pPresent ? (UINT)((PUCHAR)pPresent->pDmaBuffer - (PUCHAR)0) : 0, status,
+                 ((LONG64)KeQueryInterruptTime() - t0) / 10);
+    return status;
+}
+
+static NTSTATUS Bc250WddmPresentImpl(_In_ const HANDLE hContext, _Inout_ DXGKARG_PRESENT* pPresent)
 {
     BC250_WDDM_OBJECT* context = WddmObject(hContext, BC250_WDDM_MAGIC_CONTEXT);
 
