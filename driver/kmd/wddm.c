@@ -4728,6 +4728,8 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
     wddm->HandleIdentityProbe = (GuardReadSetting(L"EnableHandleIdentityProbe", 0) == 1);
     // Start-latched: changing registry values does not enable existing unbound opens. Absent = on since
     // 0.7.181; closed for this start after an unclean boot, an invalid value or a registry failure (interop.c).
+    // ps4: the packets of the GPU present and the GDI translator in the engine generation of this device
+    Bc250GfxSetGcn2(Device->Liverpool);
     InteropStart(Device, &wddm->GpuPresentGate, &wddm->CddDwmInterop);
     wddm->BlitGate = (GuardReadSetting(L"EnablePresentBlit", 0) == 1);   // E20: the diagnostic CPU blit (ADR 0011)
     // M15.14, read once for this start: with the value at 0 no application surface is scanned out and the

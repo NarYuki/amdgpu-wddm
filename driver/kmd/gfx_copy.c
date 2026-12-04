@@ -3,8 +3,13 @@
 #include "gfx_copy_fields.h"
 #include "../amdgpu-import/nvd.h"
 
-/* radv_cp_dma.c cp_dma_max_byte_count(GFX10): GFX9+ field,32-byte alignment. */
-#define COPY_MAX (S_506_BYTE_COUNT(~0u) & ~31u)
+/* radv_cp_dma.c cp_dma_max_byte_count(GFX10): GFX9+ field,32-byte alignment. ps4: GCN2 (Liverpool) has the
+ * GFX7 field, BYTE_COUNT[20:0] (radv: 2 MB - 1 below GFX9), so a chunk stays below 2 MB there. */
+static int g_Bc250GfxGcn2;
+void Bc250GfxSetGcn2(int Gcn2) { g_Bc250GfxGcn2 = Gcn2 != 0; }
+int Bc250GfxIsGcn2(void) { return g_Bc250GfxGcn2; }
+#define COPY_MAX_GFX10 (S_506_BYTE_COUNT(~0u) & ~31u)
+#define COPY_MAX (g_Bc250GfxGcn2 ? (0x1FFFFFu & ~31u) : COPY_MAX_GFX10)
 #define COPY_DWORDS 7u
 
 unsigned int Bc250GfxCopyDwords(unsigned int bytes)
@@ -60,6 +65,18 @@ unsigned int Bc250GfxCopyNop(void)
 unsigned int Bc250EmitGfxAcquire(unsigned int* buffer, unsigned int capacity)
 {
     if (!buffer || capacity<BC250_GFX_ACQUIRE_DWORDS) return 0;
+    if (g_Bc250GfxGcn2) {
+        /* GCN2 has no GCR_CNTL: gfx_v7_0_emit_mem_sync's SURFACE_SYNC (gfx ring), CP_COHER_CNTL = TCL1 | TC |
+         * SH_KCACHE | SH_ICACHE actions, the whole range, poll interval 10; three one-dword NOPs make up the
+         * eight dwords every caller reserves. */
+        buffer[0]=(unsigned int)PACKET3(0x43 /* PACKET3_SURFACE_SYNC */,3);
+        buffer[1]=(1u<<22) | (1u<<23) | (1u<<27) | (1u<<29);
+        buffer[2]=0xffffffffu;
+        buffer[3]=0;
+        buffer[4]=0xau;
+        buffer[5]=buffer[6]=buffer[7]=Bc250GfxCopyNop();
+        return BC250_GFX_ACQUIRE_DWORDS;
+    }
     /* Same imported gfx_v10_0 sequence as shim/bc250_dispatch.c emit_mem_sync. */
     buffer[0]=(unsigned int)PACKET3(PACKET3_ACQUIRE_MEM,6);
     buffer[1]=0;

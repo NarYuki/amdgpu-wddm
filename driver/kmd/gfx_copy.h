@@ -15,6 +15,9 @@ unsigned int Bc250EmitGfxCopy(unsigned int* Buffer, unsigned int CapacityDwords,
 /* Compose a larger IB: WaitBefore orders earlier CP DMA and SyncAfter waits at
  * the end of this span. A caller batching spans supplies these only at IB edges. */
 unsigned int Bc250GfxCopyMaxBytes(void);
+/* ps4: the engine generation the copy and acquire packets are for (GCN2 Liverpool, else GFX10). */
+void Bc250GfxSetGcn2(int Gcn2);
+int Bc250GfxIsGcn2(void);
 unsigned int Bc250EmitGfxCopySpan(unsigned int* Buffer, unsigned int CapacityDwords,
     unsigned long long Source, unsigned long long Destination, unsigned int Bytes,
     int WaitBefore, int SyncAfter);

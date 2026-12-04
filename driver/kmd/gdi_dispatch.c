@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include "gdi_dispatch.h"
 #include "gdi_kernels.generated.h"
+#include "gdi_kernels_gfx7.generated.h"
+#include "gfx_copy.h"
 /* For BC250_GDI_IB_DWORDS_MAX and the ring granule only: this is the one file of the GDI path that
  * has AMD's packet definitions, so it is where that constant is held against them. */
 #include "gdi_batch.h"
@@ -96,13 +98,22 @@ static unsigned int Bc250GdiSetSh(unsigned int* buffer, unsigned int offset,
     return SH_DWORDS(count);
 }
 
+/* ps4: on GCN2 (Liverpool) the gfx700 build of the same kernels (gdi_kernels_gfx7.generated.h): wave64, its own
+ * code and resource words, an initiator without CS_W32_EN, and no COMPUTE_REQ_CTRL / COMPUTE_PGM_RSRC3. */
+#define GDI_GCN2 (Bc250GfxIsGcn2())
+#define GDI_CODE_DWORDS (GDI_GCN2 ? BC250_GDI7_CODE_DWORDS : BC250_GDI_CODE_DWORDS)
+#define GDI_CODE (GDI_GCN2 ? g_Bc250GdiCode7 : g_Bc250GdiCode)
+#define GDI_KERNELS (GDI_GCN2 ? g_Bc250GdiCodeKernels7 : g_Bc250GdiCodeKernels)
+#define GDI_INITIATOR (GDI_GCN2 ? BC250_GDI7_DISPATCH_INITIATOR : BC250_GDI_DISPATCH_INITIATOR)
+#define GDI_CODE_DWORDS_MAX (BC250_GDI7_CODE_DWORDS > BC250_GDI_CODE_DWORDS ? BC250_GDI7_CODE_DWORDS : BC250_GDI_CODE_DWORDS)
+
 static unsigned int Bc250GdiSetSh1(unsigned int* buffer, unsigned int offset, unsigned int value)
 {
     return Bc250GdiSetSh(buffer, offset, &value, 1u);
 }
 
 unsigned int Bc250GdiCodeKernelCount(void) { return BC250_GDI_KERNEL_COUNT; }
-unsigned int Bc250GdiCodeBytes(void) { return BC250_GDI_CODE_DWORDS * 4u; }
+unsigned int Bc250GdiCodeBytes(void) { return GDI_CODE_DWORDS * 4u; }
 const char* Bc250GdiCodeHash(void) { return BC250_GDI_CODE_SHA256; }
 
 /* The seven kernels are in the image, so the capability bit may be set. The one caller is wddm.c,
@@ -119,9 +130,9 @@ unsigned int Bc250GdiCodeDwords(unsigned long long bufferVa)
     unsigned int pad, total;
     if (bufferVa == 0 || (bufferVa & 3u)) return 0;
     pad = Bc250GdiPadTo(bufferVa + 4u, BC250_GDI_CODE_ALIGN);
-    total = 1u + pad + BC250_GDI_CODE_DWORDS;
+    total = 1u + pad + GDI_CODE_DWORDS;
     /* The NOP's COUNT field is 14 bits, and the whole block must not wrap the address space. */
-    if (pad + BC250_GDI_CODE_DWORDS > 0x3FFFu) return 0;
+    if (pad + GDI_CODE_DWORDS > 0x3FFFu) return 0;
     if (bufferVa > ~0ull - (unsigned long long)total * 4u) return 0;
     return total;
 }
@@ -134,10 +145,10 @@ unsigned int Bc250EmitGdiCode(unsigned int* buffer, unsigned int capacity,
     *codeVa = 0;
     total = Bc250GdiCodeDwords(bufferVa);
     if (!total || capacity < total) return 0;
-    pad = total - 1u - BC250_GDI_CODE_DWORDS;
-    buffer[0] = Bc250GdiNop(pad + BC250_GDI_CODE_DWORDS);
+    pad = total - 1u - GDI_CODE_DWORDS;
+    buffer[0] = Bc250GdiNop(pad + GDI_CODE_DWORDS);
     for (i = 0; i < pad; i++) buffer[1 + i] = 0;
-    for (i = 0; i < BC250_GDI_CODE_DWORDS; i++) buffer[1 + pad + i] = g_Bc250GdiCode[i];
+    for (i = 0; i < GDI_CODE_DWORDS; i++) buffer[1 + pad + i] = GDI_CODE[i];
     *codeVa = bufferVa + (unsigned long long)(1u + pad) * 4u;
     return total;
 }
@@ -147,7 +158,7 @@ unsigned int Bc250EmitGdiCode(unsigned int* buffer, unsigned int capacity,
  * address is at most align - 4 bytes short of a boundary. */
 unsigned int Bc250GdiCodeDwordsMax(void)
 {
-    return 1u + (BC250_GDI_CODE_ALIGN / 4u - 1u) + BC250_GDI_CODE_DWORDS;
+    return 1u + (BC250_GDI_CODE_ALIGN / 4u - 1u) + GDI_CODE_DWORDS_MAX;
 }
 
 unsigned int Bc250GdiDispatchDwordsMax(void)
@@ -176,7 +187,7 @@ unsigned int Bc250EmitGdiDispatch(unsigned int kernel, const BC250_GDI_KERNARG* 
 
     if (!buffer || !arg) return 0;
     if (kernel == 0u || kernel >= (unsigned int)Bc250GdiKernels) return 0;
-    program = &g_Bc250GdiCodeKernels[kernel];
+    program = &GDI_KERNELS[kernel];
     if (program->Dwords == 0u) return 0;
     /* COMPUTE_PGM_LO carries the program address shifted right by eight, so a program that is not
      * on a 256-byte boundary cannot be named at all. */
@@ -235,7 +246,8 @@ unsigned int Bc250EmitGdiDispatch(unsigned int kernel, const BC250_GDI_KERNARG* 
 
     /* No scratch, and no request-control state from whatever ran here before. */
     used += Bc250GdiSetSh1(buffer + used, BC250_GDI_SH_TMPRING_SIZE, 0);
-    used += Bc250GdiSetSh(buffer + used, BC250_GDI_SH_REQ_CTRL, zero, 6u);
+    if (GDI_GCN2) { buffer[used] = Bc250GdiNop(SH_DWORDS(6u) - 1u); for (i = 1; i < SH_DWORDS(6u); i++) buffer[used + i] = 0; used += SH_DWORDS(6u); }
+    else used += Bc250GdiSetSh(buffer + used, BC250_GDI_SH_REQ_CTRL, zero, 6u);
 
     /* Every compute unit of all four shader engines. A unit the board harvested or the CU mode
      * turned off is not reachable through this mask and stays off; this only says that the dispatch
@@ -254,7 +266,8 @@ unsigned int Bc250EmitGdiDispatch(unsigned int kernel, const BC250_GDI_KERNARG* 
     values[0] = program->Rsrc1;
     values[1] = program->Rsrc2;
     used += Bc250GdiSetSh(buffer + used, BC250_GDI_SH_PGM_RSRC1, values, 2u);
-    used += Bc250GdiSetSh1(buffer + used, BC250_GDI_SH_PGM_RSRC3, 0);
+    if (GDI_GCN2) { buffer[used] = Bc250GdiNop(SH_DWORDS(1u) - 1u); for (i = 1; i < SH_DWORDS(1u); i++) buffer[used + i] = 0; used += SH_DWORDS(1u); }
+    else used += Bc250GdiSetSh1(buffer + used, BC250_GDI_SH_PGM_RSRC3, 0);
 
     values[0] = BC250_GDI_GROUP_X;
     values[1] = BC250_GDI_GROUP_Y;
@@ -275,7 +288,7 @@ unsigned int Bc250EmitGdiDispatch(unsigned int kernel, const BC250_GDI_KERNARG* 
     buffer[used++] = groups[0];
     buffer[used++] = groups[1];
     buffer[used++] = groups[2];
-    buffer[used++] = BC250_GDI_DISPATCH_INITIATOR;
+    buffer[used++] = GDI_INITIATOR;
 
     /* The waves must retire before anything behind this dispatch reads the destination: the next
      * item of the same command buffer may be a DMA_DATA copy out of it, and the Present that
