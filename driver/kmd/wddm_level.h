@@ -52,7 +52,7 @@
 #define BC250_WDDM_LEVEL_DEFAULT     0x2900u   /* = catalog.json WddmVersionCap "code" (check_settings.py) */
 #define BC250_WDDM_LEVEL_FLOOR       BC250_WDDM_LEVEL_2_0   /* the 2.0 contract this binary always keeps */
 #define BC250_WDDM_LEVEL_MAX         BC250_WDDM_LEVEL_2_9
-#define BC250_WDDM_LEVEL_MIN_OS_BUILD 22621u
+#define BC250_WDDM_LEVEL_MIN_OS_BUILD 19041u   /* PS4: Windows 10 2004 and later run at the level of their own interface */
 
 /* DXGKDDI_INTERFACE_VERSION_WDDM2_0 ... WDDM2_9, d3dukmdt.h:40-51 of WDK 10.0.26100. */
 #define BC250_WDDM_INTERFACE_2_0     0x5023u
