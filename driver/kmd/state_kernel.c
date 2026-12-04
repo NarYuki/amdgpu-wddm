@@ -474,6 +474,19 @@ static NTSTATUS ValidateInputs(void)
     ExFreePoolWithTag(data,STATE_TAG);return status==STATUS_OBJECT_NAME_NOT_FOUND?STATUS_SUCCESS:status;
 }
 
+static NTSTATUS OpenSharedByName(PDRIVER_OBJECT driver,PHANDLE out)
+{
+    WCHAR path[256];UNICODE_STRING name;OBJECT_ATTRIBUTES oa;NTSTATUS status;
+    *out=NULL;
+    if(!driver->DriverExtension || !driver->DriverExtension->ServiceKeyName.Length)return STATUS_INVALID_PARAMETER;
+    status=RtlStringCchPrintfW(path,RTL_NUMBER_OF(path),
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%wZ\\SharedState",
+        &driver->DriverExtension->ServiceKeyName);
+    if(!NT_SUCCESS(status))return status;
+    RtlInitUnicodeString(&name,path);
+    InitializeObjectAttributes(&oa,&name,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+    return ZwCreateKey(out,KEY_READ|KEY_WRITE|WRITE_DAC,&oa,0,NULL,REG_OPTION_NON_VOLATILE,NULL);
+}
 NTSTATUS DriverStateInit(PDRIVER_OBJECT driver)
 {
     WCHAR catalog[65],expected[65];ULONG schema=0;AMDGPU_STATE_VALUE value;NTSTATUS status;
@@ -492,6 +505,10 @@ NTSTATUS DriverStateInit(PDRIVER_OBJECT driver)
     if(!NT_SUCCESS(status)) goto done;
     if(wcscmp(catalog,expected)) { status=STATUS_REVISION_MISMATCH; goto done; }
     status=IoOpenDriverRegistryKey(driver,DriverRegKeySharedPersistentState,KEY_READ|KEY_WRITE|WRITE_DAC,0,&Shared);
+    // Windows 10 (19041-19045) has no shared persistent state root: the call answers STATUS_INVALID_PARAMETER.
+    // The key Windows 11 hands out is <service>\SharedState; the same key is made by name there.
+    if(status==STATUS_INVALID_PARAMETER || status==STATUS_NOT_SUPPORTED || status==STATUS_NOT_IMPLEMENTED)
+        status=OpenSharedByName(driver,&Shared);
     if(!NT_SUCCESS(status)) goto done;
     status=SharedRootReadAccess(Shared);
     if(!NT_SUCCESS(status)) goto done;

@@ -126,7 +126,12 @@ API DWORD WINAPI AmdgpuClientLogDirectory(WCHAR *out,DWORD cch)
     // The shared-directory API queries service configuration, not its status.
     service=OpenServiceW(manager,L"bc250kmd",SERVICE_QUERY_CONFIG);
     if(!service){error=GetLastError();CloseServiceHandle(manager);return error;}
-    error=GetSharedServiceDirectory(service,ServiceSharedDirectoryPersistentState,out,cch-5,&needed);
+    {
+        typedef DWORD (WINAPI *SHARED_DIR)(SC_HANDLE,SERVICE_SHARED_DIRECTORY_TYPE,PWCHAR,DWORD,DWORD*);
+        HMODULE host=LoadLibraryW(L"sechost.dll");
+        SHARED_DIR call=host?(SHARED_DIR)GetProcAddress(host,"GetSharedServiceDirectory"):NULL;
+        error=call?call(service,ServiceSharedDirectoryPersistentState,out,cch-5,&needed):ERROR_PROC_NOT_FOUND;
+    }
     CloseServiceHandle(service);CloseServiceHandle(manager);
     if(error){out[0]=0;return error;}
     for(length=0;length<cch-5 && out[length];++length) {}

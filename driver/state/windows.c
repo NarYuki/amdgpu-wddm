@@ -170,7 +170,15 @@ static DWORD SharedRoot(REGSAM access,HKEY *shared)
     // registry rights remain limited to the caller's requested access mask.
     service=OpenServiceW(manager,L"bc250kmd",SERVICE_QUERY_CONFIG);
     if(!service) { error=GetLastError(); CloseServiceHandle(manager); return error; }
-    error=GetSharedServiceRegistryStateKey(service,ServiceSharedRegistryPersistentState,access,shared);
+    {
+        // Resolved at run time: Windows 10 has no such export, and a static import would keep the DLL from loading.
+        typedef DWORD (WINAPI *SHARED_KEY)(SC_HANDLE,SERVICE_SHARED_REGISTRY_STATE_TYPE,DWORD,HKEY*);
+        HMODULE host=LoadLibraryW(L"sechost.dll");
+        SHARED_KEY call=host?(SHARED_KEY)GetProcAddress(host,"GetSharedServiceRegistryStateKey"):NULL;
+        if(call)error=call(service,ServiceSharedRegistryPersistentState,access,shared);
+        else error=(DWORD)RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Services\\bc250kmd\\SharedState",0,access,shared);
+    }
     CloseServiceHandle(service); CloseServiceHandle(manager);
     return error;
 #endif
