@@ -69,9 +69,31 @@ static NTSTATUS InitializeFullWddm(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICO
     DRIVER_INITIALIZATION_DATA data;
     NTSTATUS status;
 
-    WddmBuildTable(&data);
-    status = DxgkInitialize(DriverObject, RegistryPath, &data);
-    if (!NT_SUCCESS(status)) GuardLog("DxgkInitialize failed 0x%08X", status);
+    // ps4: Windows 10. dxgkrnl admits the interface versions up to its own release and refuses a newer table, so the
+    // table's version follows the OS build: 2.9 from Windows 11 (22000), 2.7 on Windows 10 2004 to 22H2 (19041 to
+    // 19045), 2.6 on 1903/1909, 2.5 on 1809, 2.0 below. The members a version does not know are not read. The WDDM
+    // feature level of the start is decided separately (wddm_level.h: 2.0 on a build below 22621). A refused version
+    // is tried once more one release down, with the reason on the log.
+    static const struct { ULONG Build; ULONG Version; } versions[] = {
+        { 22000, DXGKDDI_INTERFACE_VERSION_WDDM2_9 }, { 19041, DXGKDDI_INTERFACE_VERSION_WDDM2_7 },
+        { 18362, DXGKDDI_INTERFACE_VERSION_WDDM2_6 }, { 17763, DXGKDDI_INTERFACE_VERSION_WDDM2_5 },
+        { 0, DXGKDDI_INTERFACE_VERSION_WDDM2_0 },
+    };
+    RTL_OSVERSIONINFOW os;
+    ULONG i;
+
+    RtlZeroMemory(&os, sizeof(os));
+    os.dwOSVersionInfoSize = sizeof(os);
+    if (!NT_SUCCESS(RtlGetVersion(&os))) os.dwBuildNumber = 0;
+    for (i = 0; i < RTL_NUMBER_OF(versions) - 1 && os.dwBuildNumber < versions[i].Build; i++) { }
+    status = STATUS_REVISION_MISMATCH;
+    for (; i < RTL_NUMBER_OF(versions); i++) {
+        WddmBuildTable(&data);
+        data.Version = versions[i].Version;
+        status = DxgkInitialize(DriverObject, RegistryPath, &data);
+        GuardLog("DxgkInitialize interface 0x%X on build %lu: 0x%08X", versions[i].Version, os.dwBuildNumber, status);
+        if (NT_SUCCESS(status) || status != STATUS_REVISION_MISMATCH) break;
+    }
     return status;
 }
 
