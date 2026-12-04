@@ -61,13 +61,13 @@ enum {
 #define LVP_GFX_RING_BYTES  0x10000u
 #define LVP_SDMA_RING_BYTES 0x40000u     // cik_sdma: 256 KiB, the most RB_WPTR (bits 2..17) can address
 #define LVP_IH_RING_BYTES   0x10000u
-// 1 GiB of GPU address space at MC 0 (Linux sets up 512 MiB on this chip): the OS aperture, the range system memory
-// is committed against when video memory spills out of the carve-out, is cut from it (paging_window.h).
-#define LVP_GART_BYTES      0x40000000ull
+// 4 GiB of GPU address space at MC 0 (Linux sets up 512 MiB on this chip): the OS aperture, the range system memory
+// is committed against when video memory lives outside the carve-out, is cut from it (paging_window.h): 2 GiB.
+#define LVP_GART_BYTES      0x100000000ull
 #define LVP_GART_PAGES      ((ULONG)(LVP_GART_BYTES / LVP_GPU_PAGE_SIZE))
-#define LVP_GART_TABLE_BYTES (LVP_GART_PAGES * 8u)          // 2 MiB
+#define LVP_GART_TABLE_BYTES (LVP_GART_PAGES * 8u)          // 8 MiB
 // The part of VRAM stage 1 owns: its last 2 MiB. The GART page table is the first MiB of it; the second is kept.
-#define LVP_VRAM_OWNED_BYTES 0x400000ull     // the GART table in the first half, the default page and the test tables after it
+#define LVP_VRAM_OWNED_BYTES 0x1000000ull    // 16 MiB, inside BC250_VRAM_TOP_RESERVED (32 MiB):    // the GART table in the first half, the default page and the test tables after it
 #define LVP_POLL_US         100000u         // amdgpu's usec_timeout
 
 typedef struct _LVP_HW {

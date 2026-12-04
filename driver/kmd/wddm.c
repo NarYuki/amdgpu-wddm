@@ -5039,7 +5039,7 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
                                            (ULONG)(PAGING_APERTURE_DEFAULT_BYTES/PAGING_APERTURE_MIB));
         Device->WddmApertureRequest=PagingApertureBytesForSetting(asked,&clamped);
         GuardLog("wddm: OS aperture asked %lu MiB, using %llu MiB%s (only MAP_APERTURE_SEGMENT uses it)",asked,
-                 Device->WddmApertureRequest/PAGING_APERTURE_MIB,clamped?" (clamped to 256..959)":"");
+                 Device->WddmApertureRequest/PAGING_APERTURE_MIB,clamped?" (clamped to 256..2048)":"");
     }
     GuardStartSubStep(L"os-aperture");
     status=GartCaptureAperture(Device,&Device->WddmAperture);

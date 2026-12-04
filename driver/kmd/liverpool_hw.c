@@ -8,7 +8,7 @@
 // INF's HKR,, writes; set-stage.cmd on the console changes it). 0, absent or unreadable is stage 0: this file then
 // allocates nothing, maps nothing and reads nothing.
 //   1  map BAR5 read/write; verify the memory controller's state, reads only          (liverpool_gmc.c)
-//   2  enable the GART for VMID 0, table in the last 4 MiB of VRAM                    (liverpool_gmc.c)
+//   2  enable the GART for VMID 0, table in the last 16 MiB of VRAM                   (liverpool_gmc.c)
 //   3  program and enable the interrupt ring                                          (liverpool_ih.c)
 //   4  load the RLC and CP microcode, start both, GFX ring test, fence by interrupt   (liverpool_gfx.c)
 //   5  load the SDMA microcode, start both engines, ring tests                        (liverpool_sdma.c)
