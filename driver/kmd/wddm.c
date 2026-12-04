@@ -5758,7 +5758,7 @@ void WddmLevelStart(_Inout_ BC250_DEVICE* Device)
 
 // ---- QueryAdapterInfo ------------------------------------------------------------------------------------------
 
-static NTSTATUS WddmDriverCaps(_In_ const BC250_DEVICE* Device, _In_ const DXGKARG_QUERYADAPTERINFO* Query)
+static NTSTATUS WddmDriverCapsFull(_In_ const BC250_DEVICE* Device, _In_ const DXGKARG_QUERYADAPTERINFO* Query)
 {
     DXGK_DRIVERCAPS* caps = (DXGK_DRIVERCAPS*)Query->pOutputData;
     BC250_WDDM* wddm = (BC250_WDDM*)Device->Wddm;
@@ -6025,6 +6025,26 @@ static NTSTATUS WddmDriverCaps(_In_ const BC250_DEVICE* Device, _In_ const DXGKA
                  (ULONG)caps->MaxOverlayPlanes, caps->MiscCaps.Value);
     }
     return STATUS_SUCCESS;
+}
+
+// An older dxgkrnl (Windows 10 19041-19045: 584 bytes) asks with the DXGK_DRIVERCAPS of its own interface, which
+// is the leading part of the one this binary is compiled with. The answer is made in full and its leading part
+// handed over; members the OS has never heard of are not its to read.
+static NTSTATUS WddmDriverCaps(_In_ const BC250_DEVICE* Device, _In_ const DXGKARG_QUERYADAPTERINFO* Query)
+{
+    DXGK_DRIVERCAPS full;
+    DXGKARG_QUERYADAPTERINFO whole;
+    NTSTATUS status;
+
+    if (Query->pOutputData == NULL) return STATUS_BUFFER_TOO_SMALL;
+    if (Query->OutputDataSize >= sizeof(full)) return WddmDriverCapsFull(Device, Query);
+    if (Query->OutputDataSize < (UINT)FIELD_OFFSET(DXGK_DRIVERCAPS, SupportMultiPlaneOverlay)) return STATUS_BUFFER_TOO_SMALL;
+    whole = *Query;
+    whole.pOutputData = &full;
+    whole.OutputDataSize = sizeof(full);
+    status = WddmDriverCapsFull(Device, &whole);
+    if (NT_SUCCESS(status)) RtlCopyMemory(Query->pOutputData, &full, Query->OutputDataSize);
+    return status;
 }
 
 static NTSTATUS WddmGpuMmuCaps(_In_ const BC250_DEVICE* Device, _In_ const DXGKARG_QUERYADAPTERINFO* Query)
