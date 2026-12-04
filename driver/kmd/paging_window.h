@@ -25,7 +25,9 @@ int PagingWindowInit(unsigned long long start, unsigned long long size,
 #define PAGING_APERTURE_MIB (1ull << 20)
 #define PAGING_APERTURE_MIN_BYTES (256ull * PAGING_APERTURE_MIB)
 #define PAGING_APERTURE_DEFAULT_BYTES (384ull * PAGING_APERTURE_MIB)
-#define PAGING_APERTURE_MAX_BYTES (447ull * PAGING_APERTURE_MIB)
+// ps4: Liverpool's GART is 1 GiB (liverpool_hw.h), so its aperture may be 1024 MiB - 64 MiB - 8 KiB = 959.99 MiB.
+// PagingApertureInit refuses what the real GART of a device cannot hold, and the start then falls back to MIN.
+#define PAGING_APERTURE_MAX_BYTES (959ull * PAGING_APERTURE_MIB)
 typedef struct { unsigned long long mc, table, bytes; } PAGING_APERTURE;
 // 1 when Bytes is a size an aperture may have: whole MiB inside [MIN, MAX].
 int PagingApertureBytesValid(unsigned long long bytes);

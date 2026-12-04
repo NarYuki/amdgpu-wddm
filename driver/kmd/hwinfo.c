@@ -75,7 +75,9 @@ void HardwareInfoWrite(BC250_DEVICE* Device, const UCHAR* VbiosBytes, ULONG Vbio
     }
 
     chip = ChipTableLookup(deviceId);
-    if (chip)
+    if (Device->Liverpool)      // ps4: the name the INF gives the adapter
+        RtlStringCchPrintfW(adapter, RTL_NUMBER_OF(adapter), L"AMD Radeon (PS4 Liverpool)");
+    else if (chip)
         RtlStringCchPrintfW(adapter, RTL_NUMBER_OF(adapter), L"AMD %s", chip);
     else if (deviceId)
         RtlStringCchPrintfW(adapter, RTL_NUMBER_OF(adapter), L"AMD Radeon (%04X)", (ULONG)deviceId);

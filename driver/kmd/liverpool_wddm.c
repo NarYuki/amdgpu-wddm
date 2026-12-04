@@ -25,7 +25,7 @@
 #include "lvp_cik_sdma.h"
 
 #define LVP_PAGING_IB_BYTES     0x80000u        // a 64 KiB job of 6-dword WRITEs padded to 8 dwords each, twice over
-#define LVP_PAGING_STAGING      0x120000u       // in the owned VRAM: past the GART table, the default page, level 6
+#define LVP_PAGING_STAGING      (LVP_GART_TABLE_BYTES + 0x20000u)       // in the owned VRAM: past the GART table, the default page, level 6
 #define LVP_PAGING_MAX_DWORDS   0x4000u         // PAGING_PRIVATE_DMA_BYTES: the largest stream of one job
 #define LVP_SDMA_CNTL_TRAP_ENABLE 0x1u          // SDMA0_CNTL__TRAP_ENABLE_MASK (oss_2_0_sh_mask.h)
 #define LVP_PAGING_SCRATCH_DWORDS 0x10000u      // one job's ring words before they are copied into the ring

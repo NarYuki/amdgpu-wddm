@@ -25,7 +25,7 @@
 // Where things are. The GPU's address space (MC) holds VRAM at the address MC_VM_FB_LOCATION gives (0xF00000000,
 // CPU physical 0x100000000, 2 GiB on the console this was written for) and, as on Linux, the GART at 0: 512 MiB
 // that the page table of VMID 0 maps to system pages. The page table is 1 MiB and must itself be in VRAM; it is
-// the first half of the last 2 MiB of VRAM, which is all of VRAM that stage 1 owns. The firmware's framebuffer is
+// the first half of the last 4 MiB of VRAM, which is all of VRAM that stage 1 owns. The firmware's framebuffer is
 // the first 8 MiB. The CPU reaches the table through a write-combined mapping, because the chip reads VRAM
 // without regard to the CPU's caches.
 #include "bc250kmd.h"
@@ -125,7 +125,7 @@ NTSTATUS LvpGmcVerify(_Inout_ LVP_HW* Hw)
     if (LvpRead(Hw, LVP_mmSRBM_STATUS) & LVP_SRBM_STATUS_MC_BUSY_MASK)
         GuardLog("liverpool: mc: note, the memory controller reports busy");
     if (NT_SUCCESS(status))
-        GuardLog("liverpool: mc: PASS, stage 1 owns CPU 0x%llX..0x%llX (MC 0x%llX), the last 2 MiB of VRAM", owned,
+        GuardLog("liverpool: mc: PASS, stage 1 owns CPU 0x%llX..0x%llX (MC 0x%llX), the last 4 MiB of VRAM", owned,
                  owned + LVP_VRAM_OWNED_BYTES - 1, Hw->VramMc + Hw->VramBytes - LVP_VRAM_OWNED_BYTES);
     return status;
 }
@@ -198,7 +198,7 @@ static BOOLEAN McIdle(_In_ LVP_HW* Hw)
 static NTSTATUS LvpMcProgram(_Inout_ LVP_HW* Hw)
 {
     const ULONGLONG vramEnd = Hw->VramMc + Hw->VramBytes - 1;
-    // The second MiB of the 2 MiB this stage owns; the first holds the GART table.
+    // The second half of the VRAM this stage owns; the first holds the GART table.
     const ULONGLONG scratchMc = Hw->VramMc + Hw->VramBytes - LVP_VRAM_OWNED_BYTES / 2;
     const ULONG wantLow = (ULONG)(Hw->VramMc >> 12), wantHigh = (ULONG)(vramEnd >> 12);
     const ULONG wantDefault = (ULONG)(scratchMc >> 12);
@@ -355,7 +355,7 @@ NTSTATUS LvpGartEnable(_Inout_ LVP_HW* Hw)
         GuardLog("liverpool: gart: FAIL the registers do not read back");
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    GuardLog("liverpool: gart: PASS, 512 MiB at MC 0 for VMID 0");
+    GuardLog("liverpool: gart: PASS, 1 GiB at MC 0 for VMID 0");
     return STATUS_SUCCESS;
 }
 

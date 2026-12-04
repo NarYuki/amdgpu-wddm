@@ -5039,7 +5039,7 @@ NTSTATUS WddmStart(_Inout_ BC250_DEVICE* Device)
                                            (ULONG)(PAGING_APERTURE_DEFAULT_BYTES/PAGING_APERTURE_MIB));
         Device->WddmApertureRequest=PagingApertureBytesForSetting(asked,&clamped);
         GuardLog("wddm: OS aperture asked %lu MiB, using %llu MiB%s (only MAP_APERTURE_SEGMENT uses it)",asked,
-                 Device->WddmApertureRequest/PAGING_APERTURE_MIB,clamped?" (clamped to 256..447)":"");
+                 Device->WddmApertureRequest/PAGING_APERTURE_MIB,clamped?" (clamped to 256..959)":"");
     }
     GuardStartSubStep(L"os-aperture");
     status=GartCaptureAperture(Device,&Device->WddmAperture);
@@ -7085,6 +7085,20 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
     info->PreferredSegment.SegmentId0 = policy.Aperture ? BC250_WDDM_SEGMENT_APERTURE : BC250_WDDM_SEGMENT_VRAM;
     info->SupportedReadSegmentSet = BC250_WDDM_SEGMENT_SET(info->PreferredSegment.SegmentId0);
     info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
+    // ps4, variable memory: a surface of an application's user-mode driver that never reaches the display by itself
+    // (an E26R v3 record with none of PRIMARY, SCANOUT, DISPLAYABLE, CPU_READ and no shared bit: a windowed back
+    // buffer, a blt-model buffer) may live in system memory too, second in its preference order, as the UMD's own
+    // VRAM allocations may (EnableSharedResidency). The GPU reaches it through its page tables either way and
+    // nothing is copied through the processor. Such a surface is addressed by its GPU virtual address only (the GPU
+    // present, the engines), so it need not be physically contiguous. The compositor's v2 records stay local: its
+    // front buffers are flipped without asking for scan-out.
+    if (!gdiType && !policy.Aperture && wddm != NULL && wddm->SharedResidency && device->Liverpool &&
+        call->RecordVersion == BC250_SURFACE_RESOURCE_TEXTURE_VERSION && call->CpuViewClass == BC250_CPU_VIEW_LB7A_PLAIN) {
+        info->PreferredSegment.SegmentId1 = BC250_WDDM_SEGMENT_APERTURE;
+        info->SupportedReadSegmentSet |= BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
+        info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
+        policy.AccessedPhysically = 0;
+    }
     info->EvictionSegmentSet = 0;                   // no explicit eviction segment; VidMm owns backing-store eviction
     info->PhysicalAdapterIndex = 0;
     WddmCpuVisibleAllocationFlags(&info->FlagsWddm2);

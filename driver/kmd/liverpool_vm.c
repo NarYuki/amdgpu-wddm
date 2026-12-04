@@ -30,8 +30,8 @@
 
 #define LVP_VM_TEST_VMID        1u
 #define LVP_VM_TEST_PAGES       0x40000u            // 1 GiB
-#define LVP_VM_TEST_DIRECTORY   0x110000u           // in the owned VRAM: past the GART table and the default page
-#define LVP_VM_TEST_TABLE       0x111000u
+#define LVP_VM_TEST_DIRECTORY   (LVP_GART_TABLE_BYTES + 0x10000u)           // in the owned VRAM: past the GART table and the default page
+#define LVP_VM_TEST_TABLE       (LVP_GART_TABLE_BYTES + 0x11000u)
 #define LVP_VM_TEST_IB_VA       0x100000ull
 #define LVP_VM_TEST_DATA_VA     0x101000ull
 #define LVP_VM_TEST_IB_DWORDS   256u                // amdgpu pads a GFX IB to the ring's alignment

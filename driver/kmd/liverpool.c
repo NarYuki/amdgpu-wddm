@@ -95,6 +95,8 @@ BOOLEAN LiverpoolSetting(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
         // live in system memory, second in its preference order. Closed, a full local segment refused the
         // allocation and the UMD's caller crashed (d3d11mem.exe with Ps4GpuVramLimitMB 256, 2026-12-02).
         { L"EnableSharedResidency", 1 },
+        // The room for it: the OS aperture, 896 MiB of the 1 GiB GART (384 MiB when the value is absent).
+        { L"ApertureSegmentMegabytes", 896 },
         // GDI hardware acceleration: the gfx700 GDI kernels (gdi_kernels_gfx7.generated.h) and the GCN2 copy packets
         // (gfx_copy.c) run on Liverpool; the capability still needs the GPU desktop route (Bc250GdiHwAccelFeature).
         { L"EnableGdiHwAccel", 1 },
@@ -575,9 +577,12 @@ NTSTATUS LiverpoolStartDevice(_Inout_ BC250_DEVICE* Device, _In_ PDXGK_START_INF
     *Children = 1;
     GuardStage(StageStartDone);
     GuardRecordStartStarted();
-    if (Device->FullWddm)
+    if (Device->FullWddm) {
         GuardLog("liverpool: started, FULL WDDM TABLE, paging node on SDMA0, presents by page flip (copies on SDMA1)");
-    else
+        // What Windows shows as the adapter's memory (HardwareInformation.*): the carve-out. Without it the adapter
+        // reported 0 MiB (Win32_VideoController.AdapterRAM), and programs that size themselves by it see no memory.
+        HardwareInfoWrite(Device, NULL, 0);
+    } else
     GuardLog("liverpool: started, display-only, %s", Device->LiverpoolHw != NULL && ((LVP_HW*)Device->LiverpoolHw)->Reached != 0 ?
              "stage 1 engines behind it" : "no register written");
     return STATUS_SUCCESS;
