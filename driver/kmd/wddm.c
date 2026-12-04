@@ -11963,7 +11963,7 @@ static NTSTATUS Bc250WddmPresent(_In_ const HANDLE hContext, _Inout_ DXGKARG_PRE
     const LONG64 t0 = (LONG64)KeQueryInterruptTime();
     NTSTATUS status = Bc250WddmPresentImpl(hContext, pPresent);
     const LONG n = InterlockedIncrement(&calls);
-    if (n % 60 == 0)
+    if (n <= 12 || n % 60 == 0)
         GuardLog("wddm: Present #%ld flags 0x%08X context %p dma %u -> %u, status 0x%08X, %lld us", n, flags, hContext,
                  dma, pPresent ? (UINT)((PUCHAR)pPresent->pDmaBuffer - (PUCHAR)0) : 0, status,
                  ((LONG64)KeQueryInterruptTime() - t0) / 10);
