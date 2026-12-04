@@ -10935,7 +10935,19 @@ static void WddmPresentBlit(_In_ BC250_WDDM_OBJECT* Context, _In_ const DXGKARG_
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
     Bd289BlitEnter(passive);        // blits inside, and whether this one holds the scan-out mutex
 #endif
-    WddmPresentBlitOwned(Context,Present);
+    {
+        const LONG64 t0 = (LONG64)KeQueryInterruptTime();
+        WddmPresentBlitOwned(Context,Present);
+        {
+            static LONG64 sum, max; static LONG n;
+            const LONG64 d = (LONG64)KeQueryInterruptTime() - t0;
+            sum += d; if (d > max) max = d;
+            if (++n == 120) {
+                GuardLog("wddm: present blit timing over 120: avg %lld us, max %lld us", sum / 1200, max / 10);
+                n = 0; sum = max = 0;
+            }
+        }
+    }
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
     Bd289BlitLeave();
 #endif
