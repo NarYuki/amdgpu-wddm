@@ -598,6 +598,25 @@ static HRESULT ForwardCpu(const Config &c, const char *entry, D3D10DDIARG_OPENAD
 // Successful GPU opens of a logon image in this process (router-latch.h).
 static volatile LONG ProtectedGpuOpens;
 
+// ps4: the window bridge (Mesa frontends/d3d10umd/WindowBridge.cpp) shows OpenGL and Vulkan frames on a window through
+// a composition swap chain of a second D3D device in the same process, and only the driver that holds the bridge
+// takes the parked frame by its GPU address: that device is the bridge's own driver's, whatever the application's
+// route is. The bridge says so on the thread that creates the device. Path: the loaded driver's own file.
+static bool BridgeDevice(wchar_t *path)
+{
+#ifdef _WIN64
+    const HMODULE bridge = GetModuleHandleW(L"bc250d3d_radeonsi.dll");
+#else
+    const HMODULE bridge = GetModuleHandleW(L"bc250d3d_radeonsi32.dll");
+#endif
+    if (!bridge) return false;
+    typedef int (*CreatingFn)(void);
+    const CreatingFn creating = (CreatingFn)(void *)GetProcAddress(bridge, "WindowBridgeCreatingDevice");
+    if (!creating || !creating()) return false;
+    const DWORD n = GetModuleFileNameW(bridge, path, PathChars);
+    return n && n < PathChars;
+}
+
 static HRESULT ForwardApp(const Config &c, const wchar_t *image, const wchar_t *exe, const char *entry,
                           D3D10DDIARG_OPENADAPTER *args, size_t tableBytes)
 {
@@ -661,6 +680,17 @@ static HRESULT ForwardApp(const Config &c, const wchar_t *image, const wchar_t *
                     s.restarts_known ? s.restarts : 0xFFFFFFFFul);
     }
     AppDecision d = DecideApp(in);
+    {
+        wchar_t bridge[PathChars];
+        if (BridgeDevice(bridge)) {
+            const HRESULT hr = TryGpu(bridge, entry, args, tableBytes);
+            if (SUCCEEDED(hr)) {
+                char word[] = "bridge-device";
+                ReportApp(c, a, exe, entry, d, hr, false, bridge, hr, renderOnCpu, component, word);
+                return hr;
+            }
+        }
+    }
     // A provisional GPU route writes its record first (on the disk, flushed), so that a hang inside the GPU open or
     // later in the boot is found by the next boot. An image that cannot write it waits for the confirmation.
     if (gated && d.route == AppRoute::Gpu && in.start == StartHealth::Provisional) {
