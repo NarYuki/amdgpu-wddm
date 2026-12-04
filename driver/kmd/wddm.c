@@ -3571,6 +3571,11 @@ static void WddmVSyncArm(_Inout_ BC250_DEVICE* Device, BOOLEAN On)
     KeReleaseSpinLock(&wddm->Lock, irql);
     if (!changed) return;                       // logging stays outside the lock
 
+    // ps4: the period is 16 ms, and at the default clock resolution (15.625 ms) a periodic timer of 16 ms fires every
+    // second tick, 31.25 ms: DWM flipped at 32 Hz and every windowed Blt present waited for it (D3D9 and D3D11 alike
+    // capped at 33 fps, 2026-12-04). 1 ms resolution while the software VSync runs.
+    ExSetTimerResolution(10000, On ? TRUE : FALSE);
+
     if (On)
         GuardLog("wddm: software vsync on, %u ms period, target %u", (ULONG)BC250_WDDM_VSYNC_MS,
                  (ULONG)wddm->VSyncTargetId);
