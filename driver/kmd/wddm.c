@@ -8837,6 +8837,10 @@ static NTSTATUS WddmSubmitUmdImpl(_Inout_ BC250_DEVICE* Device, _In_opt_ BC250_W
 }
 
 static void WddmPresentBlit(BC250_WDDM_OBJECT* Context, const DXGKARG_PRESENT* Present);
+// ps4: Blt-present timing (Present DDI -> SubmitCommandVirtual of its packet -> blit done), averaged per 120 presents
+static volatile LONG64 g_BltPresentAt;
+static LONG64 g_BltWaitSum, g_BltCopySum, g_BltWaitMax;
+static LONG g_BltSamples;
 
 // Aggregate host-side elapsed time, not GPU execution time. QPC ticks and frequency
 // are logged separately so analysis needs no rounding or overflow-prone conversion.
@@ -9145,7 +9149,20 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
             present.DstRect = packet->DstRect;
             present.SubRectCnt = packet->RectCount;
             present.pDstSubRects = packet->Rects;
-            WddmPresentBlit(context, &present);
+            {
+                const LONG64 t0 = (LONG64)KeQueryInterruptTime(), at = InterlockedCompareExchange64(&g_BltPresentAt, 0, 0);
+                WddmPresentBlit(context, &present);
+                {
+                    const LONG64 t1 = (LONG64)KeQueryInterruptTime(), wait = at ? t0 - at : 0;
+                    g_BltWaitSum += wait; g_BltCopySum += t1 - t0;
+                    if (wait > g_BltWaitMax) g_BltWaitMax = wait;
+                    if (++g_BltSamples == 120) {
+                        GuardLog("wddm: blt present timing over 120: Present->submit avg %lld us max %lld us, blit avg %lld us",
+                                 g_BltWaitSum / 1200, g_BltWaitMax / 10, g_BltCopySum / 1200);
+                        g_BltSamples = 0; g_BltWaitSum = g_BltCopySum = g_BltWaitMax = 0;
+                    }
+                }
+            }
             KeMemoryBarrier();
             WddmCompleteSoftware(device, pSubmitCommand->SubmissionFenceId, node);
             return STATUS_SUCCESS;
@@ -11952,6 +11969,7 @@ static NTSTATUS Bc250WddmPresent(_In_ const HANDLE hContext, _Inout_ DXGKARG_PRE
     // A flip is handled by SetVidPnSourceAddress. A gated Blt constructs one
     // software packet below; its pixels are copied only at SubmitCommandVirtual.
     // Colour fill remains unimplemented in this diagnostic path.
+    if (pPresent->Flags.Blt) InterlockedExchange64(&g_BltPresentAt, (LONG64)KeQueryInterruptTime());
     if (context != NULL && WddmFirstCalls((BC250_WDDM*)context->Device->Wddm, WddmDdiPresent))
         GuardLog("wddm: Present flags 0x%08X source %u dest %u, %u sub-rectangles, %u DMA bytes free",
                  pPresent->Flags.Value, pPresent->NumSrcAllocations, pPresent->NumDstAllocations,
