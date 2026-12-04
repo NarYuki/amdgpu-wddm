@@ -6958,6 +6958,16 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
         {
             const int shared = UmdBlobPlacement(&view, BC250_WDDM_SEGMENT_VRAM, BC250_WDDM_SEGMENT_APERTURE,
                                                 wddm != NULL && wddm->SharedResidency, &placement);
+            // ps4: the carve-out is small (256 MiB to 2 GiB of the same RAM: an APU has no faster memory) and the
+            // surfaces the display reads have nowhere else to go. So what may live in either segment asks for system
+            // memory first and the local segment second: the local segment stays free for the compositor's surfaces
+            // and the primaries. A full local segment refused them (MakeResident E_OUTOFMEMORY for dwm.exe's 1080p
+            // surface with a game holding 74 MiB of it, 2026-12-04: dwm.exe restarted every ten seconds).
+            if (shared && device->Liverpool) {
+                const unsigned long first = placement.preferred[0];
+                placement.preferred[0] = placement.preferred[1];
+                placement.preferred[1] = first;
+            }
             info->PreferredSegment.Value = 0;
             info->PreferredSegment.SegmentId0 = placement.preferred[0];
             info->PreferredSegment.SegmentId1 = placement.preferred[1];
@@ -7087,14 +7097,15 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
     info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
     // ps4, variable memory: a surface of an application's user-mode driver that never reaches the display by itself
     // (an E26R v3 record with none of PRIMARY, SCANOUT, DISPLAYABLE, CPU_READ and no shared bit: a windowed back
-    // buffer, a blt-model buffer) may live in system memory too, second in its preference order, as the UMD's own
-    // VRAM allocations may (EnableSharedResidency). The GPU reaches it through its page tables either way and
+    // buffer, a blt-model buffer) may live in system memory too, first in its preference order, as the UMD's own
+    // VRAM allocations (EnableSharedResidency). The GPU reaches it through its page tables either way and
     // nothing is copied through the processor. Such a surface is addressed by its GPU virtual address only (the GPU
     // present, the engines), so it need not be physically contiguous. The compositor's v2 records stay local: its
     // front buffers are flipped without asking for scan-out.
     if (!gdiType && !policy.Aperture && wddm != NULL && wddm->SharedResidency && device->Liverpool &&
         call->RecordVersion == BC250_SURFACE_RESOURCE_TEXTURE_VERSION && call->CpuViewClass == BC250_CPU_VIEW_LB7A_PLAIN) {
-        info->PreferredSegment.SegmentId1 = BC250_WDDM_SEGMENT_APERTURE;
+        info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;    // system memory first, as the UMD's blobs
+        info->PreferredSegment.SegmentId1 = BC250_WDDM_SEGMENT_VRAM;
         info->SupportedReadSegmentSet |= BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
         info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
         policy.AccessedPhysically = 0;
