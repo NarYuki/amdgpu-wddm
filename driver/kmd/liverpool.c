@@ -95,6 +95,9 @@ BOOLEAN LiverpoolSetting(_In_z_ PCWSTR Name, _Out_ ULONG* Value)
         // live in system memory, second in its preference order. Closed, a full local segment refused the
         // allocation and the UMD's caller crashed (d3d11mem.exe with Ps4GpuVramLimitMB 256, 2026-12-02).
         { L"EnableSharedResidency", 1 },
+        // GDI hardware acceleration: the gfx700 GDI kernels (gdi_kernels_gfx7.generated.h) and the GCN2 copy packets
+        // (gfx_copy.c) run on Liverpool; the capability still needs the GPU desktop route (Bc250GdiHwAccelFeature).
+        { L"EnableGdiHwAccel", 1 },
     };
 
     *Value = 0;
