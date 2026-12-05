@@ -4,6 +4,7 @@
 #include "device-state.h"
 #include "device-engine.h"
 #include "device-table.h"
+#include "ddi-0073-downlevel.h"
 #include "ddi-entry.h"
 #if defined(D3D12DDI_BUILD_VERSION_0119)
 #include "engine-ddi/ddi-modern-core.h"
@@ -521,6 +522,16 @@ HRESULT fill_native_tables(Adapter& adapter,D3D12DDI_TABLE_TYPE type,void* outpu
         return with_ddi_layout(adapter.ddi_version.load(std::memory_order_acquire)>>16,[&](auto layout)->HRESULT {
             using Layout=decltype(layout); using C=typename Layout::Core;
             if(size!=sizeof(C))return E_INVALIDARG;
+            if constexpr(std::is_same_v<C,D3D12DDI_DEVICE_FUNCS_CORE_0073>) {
+                // Windows 10's runtime (ddi-0073-thunks.h): the wrapped 0088 table, and the 0073 table made from it.
+                Core wrapped88{};
+                const HRESULT result=DdiEntryTables<EntryPolicy>::wrap_core(original,&wrapped88);
+                if(result!=S_OK)return result;
+                downlevel::core88()=wrapped88;
+                C down{};
+                if(!downlevel::core_0073(wrapped88,&down))return E_UNEXPECTED;
+                *static_cast<C*>(output)=down;return S_OK;
+            } else {
             C table{},wrapped_table{};
             if constexpr(std::is_same_v<C,Core>)table=original;
 #if defined(D3D12DDI_BUILD_VERSION_0119)
@@ -535,6 +546,7 @@ HRESULT fill_native_tables(Adapter& adapter,D3D12DDI_TABLE_TYPE type,void* outpu
             if(result!=S_OK)return result;
             if(engine_ddi::entry_stats_on())time_core<Layout::version>(wrapped_table);
             *static_cast<C*>(output)=wrapped_table;return S_OK;
+            }
         });
     }
     case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D:{
@@ -546,6 +558,23 @@ HRESULT fill_native_tables(Adapter& adapter,D3D12DDI_TABLE_TYPE type,void* outpu
             if(size!=sizeof(L))return E_INVALIDARG;
             List original{};
             HRESULT hr=compose_list_0092(&original,sizeof(original),number,present,fill);if(hr!=S_OK)return hr;
+            if constexpr(std::is_same_v<L,D3D12DDI_COMMAND_LIST_FUNCS_3D_0062>) {
+                // Windows 10's runtime: the 0092 table as every 0092 runtime gets it, without its last three slots.
+                List wrapped92{};
+                if(!engine_ddi::select_barrier(&original,92))return E_UNEXPECTED;
+                hr=DdiEntryTables<EntryPolicy>::wrap_list(number,original,&wrapped92);if(hr!=S_OK)return hr;
+                if(number==1 && !ddi_experiment_off("direct-entry") && !ddi_experiment_off("recording-bind") &&
+                   !ddi_experiment_off("deferred-replay") && ddi_trace_mode()!=1)
+                    (void)engine_ddi::install_direct_list(&wrapped92,1);
+                L down{};
+                if(!downlevel::list_0062(wrapped92,&down))return E_UNEXPECTED;
+                HRESULT result=S_OK;
+                AcquireSRWLockExclusive(&adapter.tables_lock);
+                auto& prior=adapter.list_tables[number];
+                if(prior.handle && prior.handle!=runtime.handle)result=E_UNEXPECTED;
+                else{prior=runtime;*static_cast<L*>(output)=down;}
+                ReleaseSRWLockExclusive(&adapter.tables_lock);return result;
+            } else {
             L table{},wrapped{};
             if constexpr(std::is_same_v<L,List>) {
                 if(!engine_ddi::select_barrier(&original,Layout::version))return E_UNEXPECTED;
@@ -575,6 +604,7 @@ HRESULT fill_native_tables(Adapter& adapter,D3D12DDI_TABLE_TYPE type,void* outpu
             if(prior.handle && prior.handle!=runtime.handle)result=E_UNEXPECTED;
             else{prior=runtime;*static_cast<L*>(output)=wrapped;}
             ReleaseSRWLockExclusive(&adapter.tables_lock);return result;
+            }
         });
     }
 

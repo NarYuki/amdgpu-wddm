@@ -2442,6 +2442,7 @@ inline constexpr unsigned kDdiMax=kDdiDefault;
 #endif
 template<class F> HRESULT with_ddi_layout(unsigned version,F&& f) {
     switch(version) {
+    case 73: return f(DdiLayout<D3D12DDI_DEVICE_FUNCS_CORE_0073,D3D12DDI_COMMAND_LIST_FUNCS_3D_0062,73>{});   // R7, ddi-0073-thunks.h
     case 92: return f(DdiLayout<D3D12DDI_DEVICE_FUNCS_CORE_0088,D3D12DDI_COMMAND_LIST_FUNCS_3D_0092,92>{});
     case 93: return f(DdiLayout<D3D12DDI_DEVICE_FUNCS_CORE_0088,D3D12DDI_COMMAND_LIST_FUNCS_3D_0092,93>{});
     case 94: return f(DdiLayout<D3D12DDI_DEVICE_FUNCS_CORE_0088,D3D12DDI_COMMAND_LIST_FUNCS_3D_0094,94>{});

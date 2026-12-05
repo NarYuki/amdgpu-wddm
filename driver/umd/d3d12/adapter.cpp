@@ -40,10 +40,13 @@ constexpr unsigned kAppliedSettings=amdgpu_wddm::app_settings::bit(amdgpu_wddm::
 // Built with the WDK 10.0.28000 header, the shell offers every build from 0122 (no public header defines it,
 // ddi-ladder.h) down to 0092 by default; with the 26100 header it offers 0094 to 0092.
 // Both flavours offer 0122; lab overrides can select an older negotiated contract.
+// The last entry is 0073 of interface R7 (ddi-0073-thunks.h): the d3d12.dll of Windows 10 2004 to 22H2 knows no R8
+// build and picks that one; every runtime that knows an R8 build picks one of those, they come first.
 constexpr auto kSupportedVersions=[] {
-    std::array<UINT64,native12::kDdiMax-91> result{};
-    for(unsigned i=0;i<result.size();++i)
+    std::array<UINT64,native12::kDdiMax-91+1> result{};
+    for(unsigned i=0;i+1<result.size();++i)
         result[i]=(UINT64{D3D12DDI_INTERFACE_VERSION_R8}<<32)|(UINT64{native12::kDdiMax-i}<<16);
+    result[result.size()-1]=D3D12DDI_SUPPORTED_0073;
     return result;
 }();
 // The newest build the shell offers and accepts. A lab build reads AMDGPU_WDDM_LAB_DDI_MAX, a decimal build from 92 to
@@ -70,6 +73,7 @@ unsigned offered_max(bool log=false) noexcept {
 }
 bool supported(UINT interfaceVersion,UINT runtimeVersion) noexcept {
     const UINT build=runtimeVersion>>16;
+    if(interfaceVersion==D3D12DDI_INTERFACE_VERSION_R7) return build==D3D12DDI_BUILD_VERSION_0073;
     return interfaceVersion==D3D12DDI_INTERFACE_VERSION_R8 && build>=92 && build<=offered_max();
 }
 
