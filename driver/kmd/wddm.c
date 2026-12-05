@@ -11171,6 +11171,7 @@ static NTSTATUS WddmBuildGpuPresent(BC250_WDDM_OBJECT* Context, DXGKARG_PRESENT*
     ULONGLONG va[2]={0,0}, ib=Present->DmaBufferGpuVirtualAddress;
     ULONG record[BC250_GFX_PRESENT_RECORD_BYTES/sizeof(ULONG)];
     UINT i,rule,next=Present->MultipassOffset,written=0;
+    unsigned int* scratch;
     BC250_GFX_BLIT_RESULT result;
     // Every STATUS_INVALID_PARAMETER below goes through WddmGpuPresentRefuse with the check that failed.
 #define BC250_REFUSE(step,detail,vas,allocs) return WddmGpuPresentRefuse(wddm,Context,Present,(step),(detail),(vas),(allocs))
@@ -11253,21 +11254,33 @@ static NTSTATUS WddmBuildGpuPresent(BC250_WDDM_OBJECT* Context, DXGKARG_PRESENT*
             dirty[i].Right=Present->pDstSubRects[i].right;dirty[i].Bottom=Present->pDstSubRects[i].bottom;
         }
     }
+    // The packets are built in ordinary memory and written to the DMA buffer once, in order. The DMA buffer is the
+    // GPU's memory as the processor sees it: writing it in order is fast, reading it back is not (the rewrite below
+    // read the 8192 dwords twice in place at first, and a present cost 4 ms of processor time in this call).
+    scratch=(unsigned int*)ExAllocatePool2(POOL_FLAG_NON_PAGED,Present->DmaSize,BC250_WDDM_TAG);
+    if (!scratch) { if (dirty) ExFreePoolWithTag(dirty,BC250_WDDM_TAG); return STATUS_INSUFFICIENT_RESOURCES; }
     result=Bc250EmitGfxPresentBltList(surface,surface+1,&src,&dst,dirty,Present->SubRectCnt,
-        va[0],va[1],Present->MultipassOffset,&next,Present->pDmaBuffer,Present->DmaSize/4u,&written);
+        va[0],va[1],Present->MultipassOffset,&next,scratch,Present->DmaSize/4u,&written);
     rule=result!=Bc250GfxBltDone && result!=Bc250GfxBltMore ?
         WddmGpuPresentEmitterRule(surface,&src,&dst,dirty,Present->SubRectCnt,va) : 0;
     if (dirty) ExFreePoolWithTag(dirty,BC250_WDDM_TAG);
-    if (result!=Bc250GfxBltDone && result!=Bc250GfxBltMore)
+    if (result!=Bc250GfxBltDone && result!=Bc250GfxBltMore) {
+        ExFreePoolWithTag(scratch,BC250_WDDM_TAG);
         BC250_REFUSE(Bc250GpuPresentEmitter,(UINT)result*100u+rule,va,allocations);
+    }
     // Consume the entire aligned DMA buffer, one record/IB. This prevents two
     // Present records being appended while the consumer expects one exact span.
-    if (written!=Present->DmaSize/4u) BC250_REFUSE(Bc250GpuPresentWritten,written,va,allocations);
+    if (written!=Present->DmaSize/4u) {
+        ExFreePoolWithTag(scratch,BC250_WDDM_TAG);
+        BC250_REFUSE(Bc250GpuPresentWritten,written,va,allocations);
+    }
     // ps4: the copy runs on SDMA1 when the start's test allowed it (liverpool_wddm.c): the same packets, rewritten.
     // A buffer the rewrite does not recognize stays the CP's and is submitted as before.
     if (Context->Device->Liverpool && LiverpoolPresentOnSdma(Context->Device) &&
-        Bc250GfxPresentToSdma((unsigned int*)Present->pDmaBuffer, Present->DmaSize/4u) >= 0)
+        Bc250GfxPresentToSdma(scratch, Present->DmaSize/4u) >= 0)
         ((UCHAR*)record)[4] = 2;            // the record's version word: 2 = SDMA packets (Bc250GfxPresentMatches)
+    RtlCopyMemory(Present->pDmaBuffer,scratch,Present->DmaSize);
+    ExFreePoolWithTag(scratch,BC250_WDDM_TAG);
     // Once per Present, on its first pass: a stretch (point sampled) and a DstRect past the destination surface.
     if (!Present->MultipassOffset) {
         if ((LONGLONG)src.Right-src.Left!=(LONGLONG)dst.Right-dst.Left ||
