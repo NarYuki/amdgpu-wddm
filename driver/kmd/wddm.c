@@ -6528,6 +6528,12 @@ static NTSTATUS Bc250WddmCreateContext(_In_ const HANDLE hDevice, _Inout_ DXGKAR
     // no allocation or patch-location list to keep: with virtual addressing there is no patching to do at all.
     // One page, the size both reference drivers use (ROSD_COMMAND_BUFFER_SIZE, COS_COMMAND_BUFFER_SIZE).
     pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
+    // ps4: the DMA buffer of an application's context is what DxgkDdiPresent writes its copy into (a windowed
+    // D3D9 present, the GDI and bridge presents): one DMA_DATA packet a row, 145 rows a page. A 640x480 window
+    // took four passes and four submissions a frame, a 1080p one eight, each with its own fence and interrupt, and
+    // the Present system call was most of what a windowed D3D9 frame cost (profile of 2026-12-05). Eight pages
+    // hold 1170 rows: one pass up to 1080 lines.
+    if (parent->Device->Liverpool && !object->GdiContext) pCreateContext->ContextInfo.DmaBufferSize = 8 * PAGE_SIZE;
     // HLK gap G1: a GDI context's DMA buffer is the one this driver writes commands into, and the
     // guaranteed contract DMA buffer model leaves no second chance - "the display miniport driver
     // must be able to translate one command buffer into exactly one DMA buffer", and a driver that
