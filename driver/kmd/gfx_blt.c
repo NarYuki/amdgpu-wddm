@@ -137,7 +137,7 @@ int Bc250GfxPresentMatches(const void* record, unsigned int capacity,
 {
     const unsigned char* p=(const unsigned char*)record;
     if(!record || capacity<BC250_GFX_PRESENT_RECORD_BYTES || !PresentRange(address,bytes))return 0;
-    return PresentWord(p)==BC250_GFX_PRESENT_MAGIC && (PresentWord(p+4)==1 || PresentWord(p+4)==2) &&  /* 2: SDMA packets */
+    return PresentWord(p)==BC250_GFX_PRESENT_MAGIC && (PresentWord(p+4)==1 || (PresentWord(p+4)&0xFFu)==2) &&  /* 2: SDMA packets, the used dwords above bit 8 */
         PresentWord(p+8)==BC250_GFX_PRESENT_RECORD_BYTES && PresentWord(p+12)==bytes &&
         (((unsigned long long)PresentWord(p+20)<<32)|PresentWord(p+16))==address;
 }

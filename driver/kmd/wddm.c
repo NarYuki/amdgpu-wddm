@@ -9232,7 +9232,8 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
         }
         // ps4: a record of version 2 holds SDMA packets: the submission that follows is the one for SDMA1.
         if (device->Liverpool && ((const UCHAR*)pSubmitCommand->pDmaBufferPrivateData)[4] == 2)
-            LiverpoolMarkCopyIb(device, (ULONGLONG)pSubmitCommand->DmaBufferVirtualAddress, context->RootPhysical);
+            LiverpoolMarkCopyIb(device, (ULONGLONG)pSubmitCommand->DmaBufferVirtualAddress, context->RootPhysical,
+                                ((const ULONG*)pSubmitCommand->pDmaBufferPrivateData)[1] >> 8);
         if (WddmSubmitHeldHardware(device,wddm,context,
                 pSubmitCommand->DmaBufferVirtualAddress,pSubmitCommand->DmaBufferSize,
                 pSubmitCommand->SubmissionFenceId,node,"present")) {
@@ -11276,9 +11277,13 @@ static NTSTATUS WddmBuildGpuPresent(BC250_WDDM_OBJECT* Context, DXGKARG_PRESENT*
     }
     // ps4: the copy runs on SDMA1 when the start's test allowed it (liverpool_wddm.c): the same packets, rewritten.
     // A buffer the rewrite does not recognize stays the CP's and is submitted as before.
-    if (Context->Device->Liverpool && LiverpoolPresentOnSdma(Context->Device) &&
-        Bc250GfxPresentToSdma(scratch, Present->DmaSize/4u) >= 0)
-        ((UCHAR*)record)[4] = 2;            // the record's version word: 2 = SDMA packets (Bc250GfxPresentMatches)
+    if (Context->Device->Liverpool && LiverpoolPresentOnSdma(Context->Device)) {
+        const int copies = Bc250GfxPresentToSdma(scratch, Present->DmaSize/4u);
+        // The record's version word: 2 = SDMA packets (Bc250GfxPresentMatches), and above bit 8 the dwords in use,
+        // rounded up to the eight an SDMA indirect buffer is counted in: the engine is not made to read the
+        // thousands of NOPs that fill the rest of the buffer.
+        if (copies >= 0) record[1] = 2u | (((BC250_GFX_ACQUIRE_DWORDS + (ULONG)copies * 7u + 7u) & ~7u) << 8);
+    }
     RtlCopyMemory(Present->pDmaBuffer,scratch,Present->DmaSize);
     ExFreePoolWithTag(scratch,BC250_WDDM_TAG);
     // Once per Present, on its first pass: a stretch (point sampled) and a DstRect past the destination surface.

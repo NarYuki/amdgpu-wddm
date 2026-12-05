@@ -167,6 +167,7 @@ typedef struct _LVP_HW {
     BOOLEAN CopyOnSdma;             // the start's test passed: SDMA1 waits for a fence in memory before it goes on
     BOOLEAN Node0SdmaLast;          // the last node 0 job ran on SDMA1: the next GFX job waits for its fence in the ring
     ULONGLONG CopyIbVa, CopyIbRoot; // the DMA buffer wddm.c named as a present copy for the submission that follows
+    ULONG CopyIbDwords;             // how many of its dwords are in use (a multiple of eight)
     ULONGLONG CopyVmidRoot[14];     // the page directories VMID 2..15 point at, for the copies' indirect buffers
     ULONG CopyVmidSeq[14];          // the node 0 sequence of the last copy that used each
     volatile LONG Node0SdmaJobs, Node0SdmaBusy;

@@ -581,10 +581,10 @@ BOOLEAN LiverpoolPresentOnSdma(_In_ BC250_DEVICE* Device)
     return hw != NULL && hw->Node0Ready && hw->CopyOnSdma && hw->SdmaRunning;
 }
 
-void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG RootPhysical)
+void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG RootPhysical, ULONG UsedDwords)
 {
     LVP_HW* hw = Hw(Device);
-    if (hw != NULL) { hw->CopyIbVa = Va; hw->CopyIbRoot = RootPhysical; }
+    if (hw != NULL) { hw->CopyIbVa = Va; hw->CopyIbRoot = RootPhysical; hw->CopyIbDwords = UsedDwords; }
 }
 
 static NTSTATUS Node0SubmitCopy(_Inout_ LVP_HW* hw, ULONGLONG RootPhysical, ULONGLONG Va, ULONG Bytes, _Out_ ULONG* Seq)
@@ -654,8 +654,9 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
         (RootPhysical & 0xFFFull) != 0 || (Va >> LVP_VM_VA_BITS) != 0)
         return STATUS_INVALID_PARAMETER;
     if (hw->CopyOnSdma && hw->CopyIbVa == Va && hw->CopyIbRoot == RootPhysical) {
+        const ULONG used = hw->CopyIbDwords;
         hw->CopyIbVa = hw->CopyIbRoot = 0;
-        return Node0SubmitCopy(hw, RootPhysical, Va, Bytes, Seq);
+        return Node0SubmitCopy(hw, RootPhysical, Va, used >= 8 && (used & 7) == 0 && used <= Bytes / 4 ? used * 4 : Bytes, Seq);
     }
     done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
     seq = hw->Node0Seq + 1;

@@ -108,7 +108,7 @@ BOOLEAN LiverpoolNode0Fence(_In_ BC250_DEVICE* Device, _Out_ ULONG* Value);
 // The present copy on SDMA1: TRUE when DxgkDdiPresent is to encode its copy as SDMA packets (latched for the start),
 // and the naming of the DMA buffer that holds them, right before its submission.
 BOOLEAN LiverpoolPresentOnSdma(_In_ BC250_DEVICE* Device);
-void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG RootPhysical);
+void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG RootPhysical, ULONG UsedDwords);
 BOOLEAN LiverpoolNode0Recover(_Inout_ BC250_DEVICE* Device);
 // liverpool_caps.c: the UMD caps blob (DXGKQAITYPE_UMDRIVERPRIVATE) of a Liverpool device, Bytes >= UMD_CAPS_BYTES.
 NTSTATUS LiverpoolUmdCaps(_In_ BC250_DEVICE* Device, _Out_writes_bytes_(Bytes) PVOID Out, ULONG Bytes);
