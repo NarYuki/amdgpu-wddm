@@ -619,6 +619,22 @@ void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG n)
              "under arm 0x%08X (0x%08X), the next driver loads are display-only", n, arm, (ULONG)status);
 }
 
+// A full-table start whose adapter reset failed: Windows bugchecks next (0x116), and the warm reboot that follows
+// reaches DriverEntry with engines nobody reset. Without a record that load took the full table again, because the
+// start had been confirmed healthy and its record cleared, and hung in the interrupt ring (Windows 10, 2026-12-05).
+// The crash record under the armed value keeps every later load display-only until set-stage.cmd arms a new attempt.
+void LiverpoolAdapterResetFailed(_Inout_ BC250_DEVICE* Device)
+{
+    ULONG arm = 0;
+    NTSTATUS status;
+
+    if (!Device->FullWddm || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (!NT_SUCCESS(DriverStateRawNumber(LVP_VALUE_FULL_ARM, &arm))) return;
+    status = RecordWrite(LVP_STAGE_FULL_TABLE, arm);
+    GuardLog("liverpool: the adapter reset failed: crash record written under arm 0x%08X (0x%08X), the next driver "
+             "loads are display-only", arm, (ULONG)status);
+}
+
 void LiverpoolStagePresented(_Inout_ BC250_DEVICE* Device)
 {
     LVP_HW* hw = (LVP_HW*)Device->LiverpoolHw;

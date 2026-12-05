@@ -65,6 +65,7 @@ HANDLE PspFirmwareDirectory(void);
 void LiverpoolPresented(_Inout_ BC250_DEVICE* Device);
 // wddm.c: the picture check of the full table (read-only samples of the scan-out, the primary and the blit source).
 void WddmLiverpoolPictureDump(_Inout_ BC250_DEVICE* Device);
+void LiverpoolAdapterResetFailed(_Inout_ BC250_DEVICE* Device);   // a failed TDR: the reboot after it is display-only
 void LiverpoolAdapterRestarted(_Inout_ BC250_DEVICE* Device, LONG Restarts);   // TDR guard: the 2nd restart disarms
 void WddmLiverpoolFlipReport(_In_ BC250_DEVICE* Device);     // flips, VSync and flip copies, every 10 s
 extern volatile LONG g_LiverpoolVramLimitMb;                 // liverpool_hw.c: registry Ps4GpuVramLimitMB

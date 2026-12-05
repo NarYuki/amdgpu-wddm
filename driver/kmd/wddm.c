@@ -9675,6 +9675,7 @@ static NTSTATUS Bc250WddmResetFromTimeout(_In_ const HANDLE hAdapter)
     // memory under an engine this driver has not actually stopped. S1 above returns
     // success only when its witnesses prove every engine idle; every other case is this one.
     GuardLog("wddm: ResetFromTimeout failed: GPU memory access not proven stopped");
+    if (device != NULL && device->Liverpool) LiverpoolAdapterResetFailed(device);
     return STATUS_UNSUCCESSFUL;
 }
 
