@@ -171,6 +171,11 @@ typedef struct _LVP_HW {
     ULONGLONG CopyVmidRoot[14];     // the page directories VMID 2..15 point at, for the copies' indirect buffers
     ULONG CopyVmidSeq[14];          // the node 0 sequence of the last copy that used each
     volatile LONG Node0SdmaJobs, Node0SdmaBusy;
+    // Copies that wait for the node 0 job before them: submitted to SDMA1 when that job's fence is seen (CopyPump).
+    KSPIN_LOCK CopyLock;
+    struct { ULONG After, Count, Vmid; ULONG Packet[16]; } CopyQueue[8];
+    ULONG CopyHead, CopyCount;
+    volatile LONG Node0SdmaDeferred;
     ULONG InjectGfxHang;            // test only: the node 0 job number whose CP waits forever, 0 = none
 } LVP_HW;
 

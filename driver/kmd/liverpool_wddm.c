@@ -539,60 +539,44 @@ static ULONG LvpCopyVmid(_Inout_ LVP_HW* Hw, ULONGLONG RootPhysical, ULONG Done)
 
 static void LvpCopyPathTest(_Inout_ LVP_HW* hw)
 {
-    volatile ULONG* page = (volatile ULONG*)hw->Node0Fence.Va;
-    const ULONGLONG target = hw->Node0Fence.Gpu + 0x400, fence = hw->Node0Fence.Gpu + 0x404;
-    ULONG packet[32], n, waited;
-    BOOLEAN early, late = FALSE;
-
     hw->CopyOnSdma = FALSE;
     hw->Node0SdmaLast = FALSE;
     hw->CopyIbVa = hw->CopyIbRoot = 0;
+    hw->CopyIbDwords = 0;
     RtlZeroMemory(hw->CopyVmidRoot, sizeof(hw->CopyVmidRoot));
     RtlZeroMemory(hw->CopyVmidSeq, sizeof(hw->CopyVmidSeq));
-    hw->Node0SdmaJobs = hw->Node0SdmaBusy = 0;
-    if (!hw->SdmaRunning || hw->Sdma[1].Data == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    hw->Node0SdmaJobs = hw->Node0SdmaBusy = hw->Node0SdmaDeferred = 0;
+    KeInitializeSpinLock(&hw->CopyLock);
+    hw->CopyHead = hw->CopyCount = 0;
+    if (!hw->SdmaRunning || hw->Sdma[1].Data == NULL) return;
+    // cik_sdma_set_trap_irq_state for SDMA1: the TRAP behind each copy's fence is what reports it.
     LvpWrite(hw, LVP_mmSDMA0_CNTL + LVP_SDMA1_REGISTER_OFFSET,
              LvpRead(hw, LVP_mmSDMA0_CNTL + LVP_SDMA1_REGISTER_OFFSET) | LVP_SDMA_CNTL_TRAP_ENABLE);
-    // The wait must hold while the dword is not the reference (2 ms here, far more than any poll interval) and end
-    // when it becomes it.
-    page[0x100] = 0; page[0x101] = 0;
-    KeMemoryBarrier();
-    n = LvpEmitSdmaPoll(packet, target, 0x600DF00Du, 4);
-    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 64);
-    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 1024);
-    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 16384);
-    n += LvpEmitSdmaFence(packet + n, fence, 0x5D3A0001u);
-    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) { GuardLog("liverpool: present copy: SDMA1 took no test, the CP copies"); return; }
-    KeStallExecutionProcessor(2000);
-    early = page[0x101] == 0x5D3A0001u;
-    page[0x100] = 0x600DF00Du;
-    KeMemoryBarrier();
-    for (waited = 0; waited < 200000 && !late; waited += 20) { late = page[0x101] == 0x5D3A0001u; if (!late) KeStallExecutionProcessor(20); }
-    hw->CopyOnSdma = !early && late;
-    // How long one wait lasts before it gives up (0xFFF polls), at two intervals: the unit of the interval field.
-    if (late) {
-        static const ULONG intervals[2] = { 4, 64 };
-        ULONG k;
-        for (k = 0; k < 2; k++) {
-            LARGE_INTEGER f, t0, t1;
-            page[0x100] = 0; page[0x101] = 0;
-            KeMemoryBarrier();
-            n = LvpEmitSdmaPoll(packet, target, 0x600DF00Du, intervals[k]);
-            n += LvpEmitSdmaFence(packet + n, fence, 0x5D3A0002u + k);
-            t0 = KeQueryPerformanceCounter(&f);
-            if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) break;
-            for (waited = 0; waited < 2000000 && page[0x101] != 0x5D3A0002u + k; waited += 10) KeStallExecutionProcessor(10);
-            t1 = KeQueryPerformanceCounter(NULL);
-            GuardLog("liverpool: present copy: a wait of 0xFFF polls at interval %lu gave up after %llu us%s", intervals[k],
-                     (ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000ull / (ULONGLONG)f.QuadPart,
-                     page[0x101] != 0x5D3A0002u + k ? " (NOT within 2 s)" : "");
-            if (page[0x101] != 0x5D3A0002u + k) { hw->CopyOnSdma = FALSE; break; }
-        }
+    hw->CopyOnSdma = TRUE;
+    GuardLog("liverpool: present copy: on SDMA1 (ordered by node 0's fence; a copy behind a running job is "
+             "submitted when that job's fence is seen)");
+}
+
+// The copies that wait: every one whose predecessor's fence has been written goes to SDMA1 now, in order. Called
+// with every look at node 0's fence (the interrupt's DPC, the submission paths). Any IRQL up to DISPATCH_LEVEL.
+// (POLL_REG_MEM in the SDMA ring would be the engine's own wait, as on the GFX ring, but on this chip one poll
+// lasts about half a millisecond at the smallest interval, measured 2026-12-05: too coarse for a present.)
+static void LvpCopyPump(_Inout_ LVP_HW* hw)
+{
+    KIRQL irql;
+
+    if (!hw->CopyOnSdma || hw->CopyCount == 0) return;
+    KeAcquireSpinLock(&hw->CopyLock, &irql);
+    while (hw->CopyCount != 0) {
+        const ULONG done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+        const ULONG slot = hw->CopyHead;
+        if ((LONG)(done - hw->CopyQueue[slot].After) < 0) break;
+        LvpGartFlush(hw, hw->CopyQueue[slot].Vmid);         // the process's page tables as they are now
+        if (!LvpRingSubmit(hw, &hw->Sdma[1], hw->CopyQueue[slot].Packet, hw->CopyQueue[slot].Count)) break;
+        hw->CopyHead = (slot + 1) % RTL_NUMBER_OF(hw->CopyQueue);
+        hw->CopyCount--;
     }
-    GuardLog("liverpool: present copy: SDMA1 wait test: fence before the reference %u, after it %u (%lu us): %s",
-             (unsigned)early, (unsigned)late, waited,
-             hw->CopyOnSdma ? "presents copy on SDMA1" : (late ? "SDMA1 does not wait, the CP copies as before"
-                                                               : "SDMA1 DID NOT END the test, the CP copies as before"));
+    KeReleaseSpinLock(&hw->CopyLock, irql);
 }
 
 BOOLEAN LiverpoolPresentOnSdma(_In_ BC250_DEVICE* Device)
@@ -609,21 +593,16 @@ void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG R
 
 static NTSTATUS Node0SubmitCopy(_Inout_ LVP_HW* hw, ULONGLONG RootPhysical, ULONGLONG Va, ULONG Bytes, _Out_ ULONG* Seq)
 {
-    ULONG packet[64], n = 0, seq, vmid;
+    ULONG packet[16], n = 0, seq, vmid;
     const ULONG done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+    BOOLEAN deferred = FALSE;
+    KIRQL irql;
 
+    LvpCopyPump(hw);
     vmid = LvpCopyVmid(hw, RootPhysical, done);
     if (vmid == 0) { InterlockedIncrement(&hw->Node0SdmaBusy); return STATUS_DEVICE_BUSY; }
     seq = hw->Node0Seq + 1;
     if (seq == 0) seq = 1;
-    // The job before this one, on either ring: its fence first. Four waits of rising interval, because one wait
-    // gives up after 0xFFF polls: a short job is caught at the fine interval, a long one is still waited for.
-    if (done != hw->Node0Seq) {
-        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 4);
-        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 64);
-        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 1024);
-        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 16384);
-    }
     // Every submission of this ring starts on its alignment (LvpRingSubmit pads the end), so the position of the
     // indirect buffer packet is known here: it must end on an eight dword boundary (cik_sdma_ring_emit_ib).
     while ((n + 4) & 7) packet[n++] = LVP_SDMA_NOP;
@@ -632,15 +611,40 @@ static NTSTATUS Node0SubmitCopy(_Inout_ LVP_HW* hw, ULONGLONG RootPhysical, ULON
     packet[n++] = (ULONG)(Va >> 32);
     packet[n++] = Bytes / 4;
     n += LvpEmitSdmaFence(packet + n, hw->Node0Fence.Gpu, seq);
-    LvpGartFlush(hw, vmid);                 // the process's page tables as they are now
-    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) { InterlockedIncrement(&hw->Node0SdmaBusy); return STATUS_DEVICE_BUSY; }
+    KeAcquireSpinLock(&hw->CopyLock, &irql);
+    if (hw->CopyCount != 0 || (LONG)(((volatile ULONG*)hw->Node0Fence.Va)[0] - hw->Node0Seq) < 0) {
+        // the job before this one is still running (or copies already wait): behind it
+        if (hw->CopyCount == RTL_NUMBER_OF(hw->CopyQueue)) {
+            KeReleaseSpinLock(&hw->CopyLock, irql);
+            InterlockedIncrement(&hw->Node0SdmaBusy);
+            return STATUS_DEVICE_BUSY;
+        }
+        {
+            const ULONG slot = (hw->CopyHead + hw->CopyCount) % RTL_NUMBER_OF(hw->CopyQueue);
+            hw->CopyQueue[slot].After = hw->Node0Seq;
+            hw->CopyQueue[slot].Count = n;
+            hw->CopyQueue[slot].Vmid = vmid;
+            RtlCopyMemory(hw->CopyQueue[slot].Packet, packet, n * sizeof(ULONG));
+            hw->CopyCount++;
+        }
+        deferred = TRUE;
+    } else {
+        LvpGartFlush(hw, vmid);
+        if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) {
+            KeReleaseSpinLock(&hw->CopyLock, irql);
+            InterlockedIncrement(&hw->Node0SdmaBusy);
+            return STATUS_DEVICE_BUSY;
+        }
+    }
     hw->CopyVmidSeq[vmid - 2] = seq;
     hw->Node0Seq = seq;
     hw->Node0SdmaLast = TRUE;
+    KeReleaseSpinLock(&hw->CopyLock, irql);
     *Seq = seq;
+    if (deferred) { InterlockedIncrement(&hw->Node0SdmaDeferred); LvpCopyPump(hw); }
     if (InterlockedIncrement(&hw->Node0SdmaJobs) <= 6)
         GuardLog("liverpool: node0: job %lu is a present copy on SDMA1: VMID %lu root 0x%llX, IB 0x%llX, %lu dwords%s", seq, vmid,
-                 RootPhysical, Va, Bytes / 4, done != seq - 1 ? ", behind a running job" : "");
+                 RootPhysical, Va, Bytes / 4, deferred ? ", behind a running job" : "");
     return STATUS_SUCCESS;
 }
 
@@ -658,6 +662,7 @@ BOOLEAN LiverpoolNode0Fence(_In_ BC250_DEVICE* Device, _Out_ ULONG* Value)
     LVP_HW* hw = Hw(Device);
     *Value = 0;
     if (hw == NULL || !hw->Node0Ready || hw->Node0Fence.Va == NULL) return FALSE;
+    LvpCopyPump(hw);
     *Value = ((volatile ULONG*)hw->Node0Fence.Va)[0];
     return TRUE;
 }
