@@ -569,6 +569,26 @@ static void LvpCopyPathTest(_Inout_ LVP_HW* hw)
     KeMemoryBarrier();
     for (waited = 0; waited < 200000 && !late; waited += 20) { late = page[0x101] == 0x5D3A0001u; if (!late) KeStallExecutionProcessor(20); }
     hw->CopyOnSdma = !early && late;
+    // How long one wait lasts before it gives up (0xFFF polls), at two intervals: the unit of the interval field.
+    if (late) {
+        static const ULONG intervals[2] = { 4, 64 };
+        ULONG k;
+        for (k = 0; k < 2; k++) {
+            LARGE_INTEGER f, t0, t1;
+            page[0x100] = 0; page[0x101] = 0;
+            KeMemoryBarrier();
+            n = LvpEmitSdmaPoll(packet, target, 0x600DF00Du, intervals[k]);
+            n += LvpEmitSdmaFence(packet + n, fence, 0x5D3A0002u + k);
+            t0 = KeQueryPerformanceCounter(&f);
+            if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) break;
+            for (waited = 0; waited < 2000000 && page[0x101] != 0x5D3A0002u + k; waited += 10) KeStallExecutionProcessor(10);
+            t1 = KeQueryPerformanceCounter(NULL);
+            GuardLog("liverpool: present copy: a wait of 0xFFF polls at interval %lu gave up after %llu us%s", intervals[k],
+                     (ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000ull / (ULONGLONG)f.QuadPart,
+                     page[0x101] != 0x5D3A0002u + k ? " (NOT within 2 s)" : "");
+            if (page[0x101] != 0x5D3A0002u + k) { hw->CopyOnSdma = FALSE; break; }
+        }
+    }
     GuardLog("liverpool: present copy: SDMA1 wait test: fence before the reference %u, after it %u (%lu us): %s",
              (unsigned)early, (unsigned)late, waited,
              hw->CopyOnSdma ? "presents copy on SDMA1" : (late ? "SDMA1 does not wait, the CP copies as before"
