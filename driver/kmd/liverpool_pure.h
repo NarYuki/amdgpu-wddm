@@ -140,6 +140,21 @@ static __inline LVP_U32 LvpEmitVmFlush(LVP_U32* Out, LVP_U32 Vmid, unsigned long
     return n;
 }
 
+// gfx_v7_0_ring_emit_pipeline_sync: the PFP waits until the fence dword at Address reads Sequence, that is until the
+// job that ends with that fence has left the pipeline (its end-of-pipe event wrote it). What follows in the ring -
+// the page directory of another process - then cannot reach draws that are still in flight. Seven dwords.
+static __inline LVP_U32 LvpEmitPipelineSync(LVP_U32* Out, unsigned long long Address, LVP_U32 Sequence)
+{
+    Out[0] = LvpPacket3(LVP_PACKET3_WAIT_REG_MEM, 5);
+    Out[1] = 3u | (1u << 4) | (1u << 8);        // function equal, memory space, engine pfp
+    Out[2] = (LVP_U32)Address & 0xFFFFFFFCu;
+    Out[3] = (LVP_U32)(Address >> 32) & 0xFFFFu;
+    Out[4] = Sequence;
+    Out[5] = 0xFFFFFFFFu;
+    Out[6] = 4;                                 // poll interval
+    return 7;
+}
+
 // gfx_v7_0_ring_emit_ib_gfx: run Dwords dwords at Address in the address space of Vmid. Four dwords.
 static __inline LVP_U32 LvpEmitIb(LVP_U32* Out, unsigned long long Address, LVP_U32 Dwords, LVP_U32 Vmid)
 {

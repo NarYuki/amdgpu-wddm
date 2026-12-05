@@ -103,7 +103,7 @@ NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device)
         ((volatile ULONG*)hw->Node0Fence.Va)[0] = 0;
         hw->Node0Seq = 0;
         hw->Node0Root = 0;
-        hw->Node0Jobs = hw->Node0Busy = hw->Node0Resets = 0;
+        hw->Node0Jobs = hw->Node0Busy = hw->Node0Resets = hw->Node0Chained = 0;
         LvpWrite(hw, LVP_mmCP_INT_CNTL_RING0, LvpRead(hw, LVP_mmCP_INT_CNTL_RING0) | LVP_CP_INT_CNTL_TIME_STAMP_INT_ENABLE);
         hw->Node0Ready = TRUE;
         GuardLog("liverpool: wddm: node 0 on the GFX ring: VMID 1 range 0..0x%08X, fence 0x%llX",
@@ -532,13 +532,22 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
         (RootPhysical & 0xFFFull) != 0 || (Va >> LVP_VM_VA_BITS) != 0)
         return STATUS_INVALID_PARAMETER;
     done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
-    if (done != hw->Node0Seq && RootPhysical != hw->Node0Root) {
-        InterlockedIncrement(&hw->Node0Busy);
-        return STATUS_DEVICE_BUSY;
-    }
     seq = hw->Node0Seq + 1;
     if (seq == 0) seq = 1;
     n = 0;
+    // A job of another process while the last one is still running. This used to be refused (STATUS_DEVICE_BUSY),
+    // and wddm.c then held the submission on the processor until the ring was idle: every change of process - the
+    // game, the compositor, the window bridge, three or more a frame - cost a spin or an event wait on dxgkrnl's
+    // scheduler thread and left the GPU idle until the next job arrived (measured before: 2.9 to 4.0 ms of GFX idle
+    // a frame; on 2026-12-05 osu! at 7 ms a frame with stutter, Undertale stuttering under D3D9). The wait is the
+    // GPU's own now, as in gfx_v7_0_ring_emit_pipeline_sync: the PFP waits in the ring for the last job's fence,
+    // then takes the new directory. The submission returns at once and the GPU goes on without the processor.
+    if (done != hw->Node0Seq && RootPhysical != hw->Node0Root) {
+        n += LvpEmitPipelineSync(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq);
+        if (InterlockedIncrement(&hw->Node0Chained) <= 4)
+            GuardLog("liverpool: node0: job %lu chained behind %lu of another process (pipeline sync in the ring)",
+                     seq, hw->Node0Seq);
+    }
     // Test only: WAIT_REG_MEM (PM4 0x3C, ME, memory, "equal") on a fence dword for a value never written: the CP
     // stops here for good, the TDR comes, and LiverpoolNode0Recover has to restart the GFX block.
     if (hw->InjectGfxHang != 0 && seq == hw->InjectGfxHang) {

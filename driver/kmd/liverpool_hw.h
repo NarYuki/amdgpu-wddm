@@ -162,7 +162,7 @@ typedef struct _LVP_HW {
     BOOLEAN Node0Ready;
     ULONG Node0Seq;                 // the last sequence on the ring
     ULONGLONG Node0Root;            // the page directory VMID 1 points at (physical, as GMC v7 takes it)
-    volatile LONG Node0Jobs, Node0Busy, Node0Resets;
+    volatile LONG Node0Jobs, Node0Busy, Node0Resets, Node0Chained;
     ULONG InjectGfxHang;            // test only: the node 0 job number whose CP waits forever, 0 = none
 } LVP_HW;
 
