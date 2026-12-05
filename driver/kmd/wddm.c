@@ -7021,9 +7021,15 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
             // and the primaries. A full local segment refused them (MakeResident E_OUTOFMEMORY for dwm.exe's 1080p
             // surface with a game holding 74 MiB of it, 2026-12-04: dwm.exe restarted every ten seconds).
             if (shared && device->Liverpool) {
-                const unsigned long first = placement.preferred[0];
-                placement.preferred[0] = placement.preferred[1];
-                placement.preferred[1] = first;
+                // 2026-12-05: system memory only, not "system memory first, local second". With two segments in
+                // the supported set VidMm migrates allocations between them as its budgets move: 20 000 paging
+                // operations a minute under Minecraft, and four times that day a render job faulted on a page
+                // whose mapping was being moved (VM fault, then a memory controller that no reset freed:
+                // VIDEO_TDR_FAILURE). An APU has no faster memory to migrate to, so nothing is lost by having one
+                // home for each allocation; the local segment keeps what the display reads.
+                placement.preferred[0] = BC250_WDDM_SEGMENT_APERTURE;
+                placement.preferred[1] = 0;
+                placement.supported = BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
             }
             info->PreferredSegment.Value = 0;
             info->PreferredSegment.SegmentId0 = placement.preferred[0];
@@ -7161,9 +7167,8 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
     // front buffers are flipped without asking for scan-out.
     if (!gdiType && !policy.Aperture && wddm != NULL && wddm->SharedResidency && device->Liverpool &&
         call->RecordVersion == BC250_SURFACE_RESOURCE_TEXTURE_VERSION && call->CpuViewClass == BC250_CPU_VIEW_LB7A_PLAIN) {
-        info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;    // system memory first, as the UMD's blobs
-        info->PreferredSegment.SegmentId1 = BC250_WDDM_SEGMENT_VRAM;
-        info->SupportedReadSegmentSet |= BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
+        info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;    // system memory only, as the UMD's blobs
+        info->SupportedReadSegmentSet = BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
         info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
         policy.AccessedPhysically = 0;
     }
@@ -7182,9 +7187,8 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
              object->Allocation.Width != 0 && object->Allocation.Height != 0) {
         static volatile LONG spilled;
         const LONG n = InterlockedIncrement(&spilled);
-        info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;
-        info->PreferredSegment.SegmentId1 = BC250_WDDM_SEGMENT_VRAM;
-        info->SupportedReadSegmentSet |= BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
+        info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;    // one home, no migration (see the blobs)
+        info->SupportedReadSegmentSet = BC250_WDDM_SEGMENT_SET(BC250_WDDM_SEGMENT_APERTURE);
         info->SupportedWriteSegmentSet = info->SupportedReadSegmentSet;
         policy.AccessedPhysically = 0;
         if (n <= 16 || n % 1000 == 0)
