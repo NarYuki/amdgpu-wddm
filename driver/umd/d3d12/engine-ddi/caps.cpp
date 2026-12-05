@@ -451,8 +451,34 @@ bool policy_tier_valid(const PolicyTier& t, uint32_t highest) noexcept {
     return t.set == 0 ? t.value == 0 : t.set == 1 && t.value <= highest;
 }
 
+// A runtime of interface R7 (DDI build 0073, the d3d12.dll of Windows 10 2004 to 22H2) asks the same caps types
+// with the payloads of its time. Those are leading parts of the payloads answered here (the header grows each
+// payload at its end: D3D12_OPTIONS_DATA_0073 is the first 100 bytes of _0089, checked member by member). So for
+// such a request the answer is built in a scratch payload of this revision's size, seeded with the bytes the
+// runtime passed (the inputs are in them), and build_caps copies back as many bytes as the runtime gave.
+struct DownlevelPayload {
+    bool on = false;
+    void* target = nullptr;
+    uint32_t bytes = 0;
+    alignas(16) unsigned char scratch[1024];
+};
+inline DownlevelPayload& downlevel_payload() noexcept {
+    static thread_local DownlevelPayload p;
+    return p;
+}
+
 template <class T> T* payload(const D3D12DDIARG_GETCAPS& r) noexcept {
     if (r.DataSize == sizeof(T) && r.pData) return static_cast<T*>(r.pData);
+    DownlevelPayload& down = downlevel_payload();
+    if (down.on && r.pData && r.DataSize && r.DataSize < sizeof(T) && sizeof(T) <= sizeof(down.scratch)) {
+        std::memset(down.scratch, 0, sizeof(T));
+        std::memcpy(down.scratch, r.pData, r.DataSize);
+        down.target = r.pData;
+        down.bytes = r.DataSize;
+        log_line("GetCaps type %u: DataSize %u of %zu, answered as the leading part (DDI 0073)",
+                 static_cast<unsigned>(r.Type), r.DataSize, sizeof(T));
+        return reinterpret_cast<T*>(down.scratch);
+    }
     log_line("GetCaps type %u: DataSize %u, pData %s; this revision answers only %zu bytes", static_cast<unsigned>(r.Type),
              r.DataSize, r.pData ? "set" : "null", sizeof(T));
     return nullptr;
@@ -1071,10 +1097,23 @@ static HRESULT build_shell_caps(uint32_t ddi_version, const D3D12DDIARG_GETCAPS&
 }
 
 HRESULT build_caps(const AdapterCaps* caps, uint32_t ddi_version, const D3D12DDIARG_GETCAPS* request) noexcept {
-    if (!request || ddi_version < kDdiVersionMin || ddi_version > kDdiVersionMax) return E_INVALIDARG;
-    if (!caps_type_reads_engine(static_cast<UINT>(request->Type))) return build_shell_caps(ddi_version, *request);
-    if (!caps) return E_INVALIDARG;
-    return build_engine_caps(*caps, ddi_version, *request);
+    // 3 is D3D12DDI_BUILD_VERSION_0073: the builds of interface R7 count from 0070, those of R8 are their names.
+    const bool downlevel = ddi_version == D3D12DDI_BUILD_VERSION_0073;
+    if (!request || (!downlevel && (ddi_version < kDdiVersionMin || ddi_version > kDdiVersionMax))) return E_INVALIDARG;
+    DownlevelPayload& down = downlevel_payload();
+    down.on = downlevel;
+    down.target = nullptr;
+    HRESULT hr;
+    if (!caps_type_reads_engine(static_cast<UINT>(request->Type))) hr = build_shell_caps(ddi_version, *request);
+    else if (!caps) hr = E_INVALIDARG;
+    else hr = build_engine_caps(*caps, ddi_version, *request);
+    if (SUCCEEDED(hr) && down.target) std::memcpy(down.target, down.scratch, down.bytes);
+    if (downlevel && FAILED(hr))
+        log_line("GetCaps type %u (DDI 0073): DataSize %u -> 0x%08lX", static_cast<unsigned>(request->Type),
+                 request->DataSize, static_cast<unsigned long>(hr));
+    down.on = false;
+    down.target = nullptr;
+    return hr;
 }
 
 } // namespace engine_ddi
