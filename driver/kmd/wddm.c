@@ -7172,16 +7172,14 @@ static int WddmCreateAdmit(void* Context, unsigned long Index, unsigned long* Sl
     // alone. But dwm.exe makes far more than front buffers (a surface a window, caches, intermediate targets): it
     // held 56 MiB of the 207 MiB with an empty desktop, and with a browser and a game it ran the local segment
     // full and exited with STATUS_FATAL_MEMORY_EXHAUSTION (0xC00001AD, twice in one session on Windows 10: the
-    // screen goes black until it is restarted). What it flips has the size of the display source. So a v2 record of
-    // any other size, with none of the display bits, may live in system memory, first in its preference order, like
-    // an application's surface above; a record of the source's size stays local.
+    // screen goes black until it is restarted). Measured on its start: eleven records of the source's size, five with
+    // the PRIMARY bit and six without. So a v2 record with none of the display bits may live in system memory, first
+    // in its preference order, like an application's surface above; a record with PRIMARY stays local.
     else if (!gdiType && !policy.Aperture && wddm != NULL && wddm->SharedResidency && device->Liverpool &&
              g_ApertureOffered && call->RecordVersion == 2ul && !object->ScanoutRequested &&
              (call->RecordAccess & (BC250_SURFACE_RESOURCE_PRIMARY | BC250_SURFACE_RESOURCE_SCANOUT |
                                     BC250_SURFACE_RESOURCE_DISPLAYABLE)) == 0 &&
-             object->Allocation.Width != 0 && object->Allocation.Height != 0 &&
-             (object->Allocation.Width != DisplaySourceWidth(device) ||
-              object->Allocation.Height != DisplaySourceHeight(device))) {
+             object->Allocation.Width != 0 && object->Allocation.Height != 0) {
         static volatile LONG spilled;
         const LONG n = InterlockedIncrement(&spilled);
         info->PreferredSegment.SegmentId0 = BC250_WDDM_SEGMENT_APERTURE;
