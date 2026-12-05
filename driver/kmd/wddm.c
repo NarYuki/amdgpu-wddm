@@ -1826,6 +1826,23 @@ static BOOLEAN WddmRingPendingLocked(_In_ const BC250_WDDM* Wddm, UINT Node)
     return Node == BC250_WDDM_NODE_COMPUTE ? Wddm->ComputeHwPending : Wddm->HwPending;
 }
 
+// The lines of the hot paths (one a submission, one a preemption). Every GuardLog line is a hypervisor call that
+// copies the text byte by byte through the guest's page tables and a write to the debugger; at a game's
+// submission rate that was thousands of lines a second from DISPATCH_LEVEL and inside the report path, on the
+// processors the audio DPCs need (Windows 10, 2026-12-05: HDMI audio breaking up under osu!, a 150 MiB UART log).
+// The first 64 of a kind are logged as before, so that a start still shows them; after that one a second, which
+// is enough to see that the path runs. The counters of the summary carry the totals.
+static BOOLEAN WddmLogOften(_Inout_ volatile LONG* Count, _Inout_ volatile LONG64* Last)
+{
+    const LONG64 now = (LONG64)KeQueryInterruptTime();
+    LONG64 last;
+
+    if (InterlockedIncrement(Count) <= 64) return TRUE;
+    last = InterlockedCompareExchange64(Last, 0, 0);
+    if (now - last < 10000000ll) return FALSE;
+    return InterlockedCompareExchange64(Last, now, last) == last;
+}
+
 // Same for a preemption. The DDI may not report inline either, and the fence it wants to name as last completed
 // is only right once any pending completion has been published - which is why both go through one DPC.
 static void WddmPreemptFence(_Inout_ BC250_DEVICE* Device, UINT FenceId, UINT NodeOrdinal)
@@ -1843,8 +1860,13 @@ static void WddmPreemptFence(_Inout_ BC250_DEVICE* Device, UINT FenceId, UINT No
     busy = NodeOrdinal == BC250_WDDM_NODE_COPY ? (wddm->PagingHead != NULL) : WddmRingPendingLocked(wddm, NodeOrdinal);
     active = wddm->ActiveSubmissions[NodeOrdinal];
     KeReleaseSpinLock(&wddm->Lock, irql);
-    GuardLog("wddm: preemption queued fence %u node %u hardware pending %u active submits %ld",
-             FenceId, NodeOrdinal, busy, active);
+    {
+        static volatile LONG count;
+        static volatile LONG64 last;
+        if (WddmLogOften(&count, &last))
+            GuardLog("wddm: preemption queued fence %u node %u hardware pending %u active submits %ld",
+                     FenceId, NodeOrdinal, busy, active);
+    }
     WddmQueueReport(wddm);
 }
 
@@ -2622,8 +2644,15 @@ static void WddmHoldReport(_In_opt_ BC250_WDDM* Wddm, _In_ const BC250_WDDM_HOLD
     }
     // Uncapped, like the line it replaces: 4081 lines in 220 s is 18 a second, and the per-submission
     // distribution is the whole point of the comparison the summary counters only total up.
-    GuardLog("wddm: %s submit fence %u held %lu us (%lu spins, %lu event, %lu timeout)",
-             What, FenceId, held, Hold->Spins, Hold->EventWakes, Hold->TimeoutWakes);
+    // (2026-12-05: capped after all, WddmLogOften says why; a hold of 20 ms or more is always logged, it is the
+    // start of a hang's story. The histogram and the maximum above keep the distribution.)
+    {
+        static volatile LONG count;
+        static volatile LONG64 last;
+        if (held >= 20000 || WddmLogOften(&count, &last))
+            GuardLog("wddm: %s submit fence %u held %lu us (%lu spins, %lu event, %lu timeout)",
+                     What, FenceId, held, Hold->Spins, Hold->EventWakes, Hold->TimeoutWakes);
+    }
 }
 
 // BGP1 may arrive in a burst when CDD stops pacing to vblank (M659).
@@ -3333,8 +3362,13 @@ static void WddmReportDpcPublish(_In_ KDPC* Dpc, _In_opt_ PVOID Context, _In_opt
             data.DmaPreempted.LastCompletedFenceId = lastFence;
             data.DmaPreempted.NodeOrdinal = node;
             data.DmaPreempted.EngineOrdinal = 0;
-            GuardLog("wddm: preemption report fence %u node %u last completed %u at DMA boundary",
-                     preemptFence, node, lastFence);
+            {
+                static volatile LONG count;
+                static volatile LONG64 last;
+                if (WddmLogOften(&count, &last))
+                    GuardLog("wddm: preemption report fence %u node %u last completed %u at DMA boundary",
+                             preemptFence, node, lastFence);
+            }
             if (WddmReport(device, &data, pairInPass))
             {
                 WddmPairingReport(wddm, FALSE);
