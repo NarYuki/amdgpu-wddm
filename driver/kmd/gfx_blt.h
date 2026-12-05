@@ -59,6 +59,11 @@ int Bc250GfxPresentSubmitMatches(const void* Record, unsigned int Capacity,
  * follow the Present geometry of Bc250PlanPresentRun: DestinationRect may extend
  * past the destination and may differ in size from SourceRect (point sampled);
  * Dirty must be inside the destination. */
+/* The buffer Bc250EmitGfxPresentBltList filled (Capacity dwords: the eight of the cache synchronization, DMA_DATA
+ * packets of seven dwords, NOPs to the end), rewritten for the SDMA engine: each copy becomes a linear COPY packet of
+ * the same seven dwords, everything else an SDMA NOP. Returns the number of copies, or -1 if the buffer is not what
+ * that function writes (nothing is changed then). ps4 (liverpool_wddm.c, the present copy on SDMA1). */
+int Bc250GfxPresentToSdma(unsigned int* Buffer, unsigned int Capacity);
 BC250_GFX_BLIT_RESULT Bc250EmitGfxPresentBltList(
     const BC250_BLIT_SURFACE* Source, const BC250_BLIT_SURFACE* Destination,
     const BC250_BLIT_RECT* SourceRect, const BC250_BLIT_RECT* DestinationRect,

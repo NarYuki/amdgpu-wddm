@@ -275,6 +275,7 @@
 #define LVP_SDMA_OPCODE_INDIRECT_BUFFER                 4
 #define LVP_SDMA_OPCODE_FENCE                           5
 #define LVP_SDMA_OPCODE_TRAP                            6
+#define LVP_SDMA_OPCODE_POLL_REG_MEM                    8
 #define LVP_SDMA_OPCODE_CONSTANT_FILL                   11
 #define LVP_SDMA_OPCODE_GENERATE_PTE_PDE                12
 #define LVP_SDMA_COPY_MAX_BYTES                         0x1FFFFFu       // cik_sdma_buffer_funcs: copy and fill

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include "gfx_blt.h"
 #include "gfx_copy.h"
+#include "../amdgpu-import/nvd.h"
 
 BC250_GFX_BLIT_RESULT Bc250EmitGfxBlt(const BC250_BLIT_PLAN* plan,
     unsigned long long sourceBase, unsigned long long destinationBase,
@@ -136,7 +137,7 @@ int Bc250GfxPresentMatches(const void* record, unsigned int capacity,
 {
     const unsigned char* p=(const unsigned char*)record;
     if(!record || capacity<BC250_GFX_PRESENT_RECORD_BYTES || !PresentRange(address,bytes))return 0;
-    return PresentWord(p)==BC250_GFX_PRESENT_MAGIC && PresentWord(p+4)==1 &&
+    return PresentWord(p)==BC250_GFX_PRESENT_MAGIC && (PresentWord(p+4)==1 || PresentWord(p+4)==2) &&  /* 2: SDMA packets */
         PresentWord(p+8)==BC250_GFX_PRESENT_RECORD_BYTES && PresentWord(p+12)==bytes &&
         (((unsigned long long)PresentWord(p+20)<<32)|PresentWord(p+16))==address;
 }
@@ -239,6 +240,34 @@ BC250_GFX_BLIT_RESULT Bc250EmitGfxPresentBltList(
     for(i=BC250_GFX_ACQUIRE_DWORDS+copied;i<capacity;i++)buffer[i]=Bc250GfxCopyNop();
     *written=capacity;
     return result;
+}
+
+int Bc250GfxPresentToSdma(unsigned int* buffer, unsigned int capacity)
+{
+    const unsigned int dma = (unsigned int)PACKET3(PACKET3_DMA_DATA, 5), nop = Bc250GfxCopyNop();
+    unsigned int i, copies = 0;
+    if (!buffer || capacity < BC250_GFX_ACQUIRE_DWORDS) return -1;
+    /* the whole shape first: nothing is rewritten unless every dword is accounted for */
+    for (i = BC250_GFX_ACQUIRE_DWORDS; i < capacity;) {
+        if (buffer[i] == dma) { if (capacity - i < 7u) return -1; i += 7u; }
+        else if (buffer[i] == nop) i++;
+        else return -1;
+    }
+    for (i = 0; i < BC250_GFX_ACQUIRE_DWORDS; i++) buffer[i] = 0;        /* SDMA NOP */
+    for (; i < capacity;) {
+        if (buffer[i] == dma) {
+            const unsigned int sourceLow = buffer[i + 2], sourceHigh = buffer[i + 3];
+            const unsigned int destinationLow = buffer[i + 4], destinationHigh = buffer[i + 5];
+            const unsigned int bytes = buffer[i + 6] & 0x1FFFFFu;   /* BYTE_COUNT[20:0]; RAW_WAIT and the rest go */
+            buffer[i] = 1u;                                         /* SDMA_OPCODE_COPY, linear */
+            buffer[i + 1] = bytes;
+            buffer[i + 2] = 0;
+            buffer[i + 3] = sourceLow; buffer[i + 4] = sourceHigh;
+            buffer[i + 5] = destinationLow; buffer[i + 6] = destinationHigh;
+            i += 7u; copies++;
+        } else buffer[i++] = 0;
+    }
+    return (int)copies;
 }
 
 void Bc250GfxPresentInvalidate(void* record, unsigned int capacity)

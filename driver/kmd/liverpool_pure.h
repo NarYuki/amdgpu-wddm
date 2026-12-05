@@ -294,6 +294,19 @@ static __inline LVP_U32 LvpEmitSdmaGenerateEntries(LVP_U32* Out, unsigned long l
     return 10;
 }
 
+// cik_sdma_ring_emit_pipeline_sync: the engine waits until the dword at Address reads Reference (function "equal",
+// memory), polling every Interval units, at most 0xFFF times; after that it goes on. Six dwords.
+static __inline LVP_U32 LvpEmitSdmaPoll(LVP_U32* Out, unsigned long long Address, LVP_U32 Reference, LVP_U32 Interval)
+{
+    Out[0] = LvpSdmaPacket(LVP_SDMA_OPCODE_POLL_REG_MEM, 0, (3u << 12) | (1u << 15));   // FUNC(3) equal, M memory (cikd.h)
+    Out[1] = (LVP_U32)Address & 0xFFFFFFFCu;
+    Out[2] = (LVP_U32)(Address >> 32);
+    Out[3] = Reference;
+    Out[4] = 0xFFFFFFFFu;
+    Out[5] = (0xFFFu << 16) | (Interval & 0xFFFFu);
+    return 6;
+}
+
 // cik_sdma_ring_emit_fence, 32 bit, and the trap that follows it. Five dwords.
 static __inline LVP_U32 LvpEmitSdmaFence(LVP_U32* Out, unsigned long long Address, LVP_U32 Sequence)
 {

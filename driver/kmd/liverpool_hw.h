@@ -163,6 +163,13 @@ typedef struct _LVP_HW {
     ULONG Node0Seq;                 // the last sequence on the ring
     ULONGLONG Node0Root;            // the page directory VMID 1 points at (physical, as GMC v7 takes it)
     volatile LONG Node0Jobs, Node0Busy, Node0Resets, Node0Chained;
+    // The present copy on SDMA1 (liverpool_wddm.c, Node0SubmitCopy).
+    BOOLEAN CopyOnSdma;             // the start's test passed: SDMA1 waits for a fence in memory before it goes on
+    BOOLEAN Node0SdmaLast;          // the last node 0 job ran on SDMA1: the next GFX job waits for its fence in the ring
+    ULONGLONG CopyIbVa, CopyIbRoot; // the DMA buffer wddm.c named as a present copy for the submission that follows
+    ULONGLONG CopyVmidRoot[14];     // the page directories VMID 2..15 point at, for the copies' indirect buffers
+    ULONG CopyVmidSeq[14];          // the node 0 sequence of the last copy that used each
+    volatile LONG Node0SdmaJobs, Node0SdmaBusy;
     ULONG InjectGfxHang;            // test only: the node 0 job number whose CP waits forever, 0 = none
 } LVP_HW;
 

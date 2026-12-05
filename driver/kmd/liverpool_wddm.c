@@ -28,6 +28,7 @@
 #define LVP_PAGING_STAGING      (LVP_GART_TABLE_BYTES + 0x20000u)       // in the owned VRAM: past the GART table, the default page, level 6
 #define LVP_PAGING_MAX_DWORDS   0x4000u         // PAGING_PRIVATE_DMA_BYTES: the largest stream of one job
 #define LVP_SDMA_CNTL_TRAP_ENABLE 0x1u          // SDMA0_CNTL__TRAP_ENABLE_MASK (oss_2_0_sh_mask.h)
+static void LvpCopyPathTest(_Inout_ LVP_HW* hw);
 #define LVP_PAGING_SCRATCH_DWORDS 0x10000u      // one job's ring words before they are copied into the ring
 
 static LVP_HW* Hw(_In_ const BC250_DEVICE* Device)
@@ -108,6 +109,7 @@ NTSTATUS LiverpoolGpuStartup(_Inout_ BC250_DEVICE* Device)
         hw->Node0Ready = TRUE;
         GuardLog("liverpool: wddm: node 0 on the GFX ring: VMID 1 range 0..0x%08X, fence 0x%llX",
                  LvpRead(hw, LVP_mmVM_CONTEXT1_PAGE_TABLE_END_ADDR), hw->Node0Fence.Gpu);
+        LvpCopyPathTest(hw);
     }
     // cik_sdma_set_trap_irq_state: the TRAP that ends each job raises IH source 224 on the MSI.
     LvpWrite(hw, LVP_mmSDMA0_CNTL, LvpRead(hw, LVP_mmSDMA0_CNTL) | LVP_SDMA_CNTL_TRAP_ENABLE);
@@ -502,6 +504,126 @@ void LiverpoolFrameCopyStats(_Out_ LONG* Count, _Out_ LONG* AvgUs, _Out_ LONG* M
     *MaxUs = InterlockedExchange(&g_FrameCopyWinMaxUs, 0);
 }
 
+// ---- node 0: the present copy on SDMA1 ---------------------------------------------------------------------------
+//
+// DxgkDdiPresent's copy (a windowed D3D9 present, a GDI present, the window bridge) was DMA_DATA packets in the GFX
+// ring: the CP's own copy, about 1.2 GB/s. Measured 2026-12-05 with an empty scene: 2.2 ms a frame at 640x480, 4.5 ms
+// at 1280x720, 6.2 ms at 1900x1000 - the copy was the frame. SDMA moves a 1920x1080 frame in under 0.34 ms. So the
+// copy is encoded as SDMA COPY packets (gfx_blt.c, Bc250GfxPresentToSdma) and its DMA buffer runs as an indirect
+// buffer of SDMA1, in order with the GFX ring's jobs by the same fence both write:
+//   - the SDMA job starts with a wait for the fence of the node 0 job before it (POLL_REG_MEM, "equal", memory);
+//   - it ends with a FENCE that writes its own sequence into node 0's fence dword, and a TRAP;
+//   - the GFX job after it waits for that sequence in the ring (LvpEmitPipelineSync), whatever its process.
+// The indirect buffer and both surfaces are addresses of the presenting process, so it runs at a VMID whose page
+// directory is that process's: VMID 2..15, one a process, written by the processor when it is assigned (never while
+// a copy that uses it may still run) and its TLB invalidated at every submission.
+// The start tests the wait: if SDMA1 does not wait for the fence on this chip, the path stays off and the copy is
+// the CP's as before.
+static ULONG LvpCopyVmid(_Inout_ LVP_HW* Hw, ULONGLONG RootPhysical, ULONG Done)
+{
+    ULONG i, free = RTL_NUMBER_OF(Hw->CopyVmidRoot);
+
+    for (i = 0; i < RTL_NUMBER_OF(Hw->CopyVmidRoot); i++) {
+        if (Hw->CopyVmidRoot[i] == RootPhysical) return i + 2;
+        // a slot whose last copy has ended (its sequence is not after the fence) may be given away
+        if (free == RTL_NUMBER_OF(Hw->CopyVmidRoot) &&
+            (Hw->CopyVmidRoot[i] == 0 || (LONG)(Done - Hw->CopyVmidSeq[i]) >= 0)) free = i;
+    }
+    if (free == RTL_NUMBER_OF(Hw->CopyVmidRoot)) return 0;
+    Hw->CopyVmidRoot[free] = RootPhysical;
+    Hw->CopyVmidSeq[free] = Done;
+    LvpWrite(Hw, free + 2 < 8 ? LVP_mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + free + 2
+                              : LVP_mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + free + 2 - 8, (ULONG)(RootPhysical >> 12));
+    return free + 2;
+}
+
+static void LvpCopyPathTest(_Inout_ LVP_HW* hw)
+{
+    volatile ULONG* page = (volatile ULONG*)hw->Node0Fence.Va;
+    const ULONGLONG target = hw->Node0Fence.Gpu + 0x400, fence = hw->Node0Fence.Gpu + 0x404;
+    ULONG packet[32], n, waited;
+    BOOLEAN early, late = FALSE;
+
+    hw->CopyOnSdma = FALSE;
+    hw->Node0SdmaLast = FALSE;
+    hw->CopyIbVa = hw->CopyIbRoot = 0;
+    RtlZeroMemory(hw->CopyVmidRoot, sizeof(hw->CopyVmidRoot));
+    RtlZeroMemory(hw->CopyVmidSeq, sizeof(hw->CopyVmidSeq));
+    hw->Node0SdmaJobs = hw->Node0SdmaBusy = 0;
+    if (!hw->SdmaRunning || hw->Sdma[1].Data == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    LvpWrite(hw, LVP_mmSDMA0_CNTL + LVP_SDMA1_REGISTER_OFFSET,
+             LvpRead(hw, LVP_mmSDMA0_CNTL + LVP_SDMA1_REGISTER_OFFSET) | LVP_SDMA_CNTL_TRAP_ENABLE);
+    // The wait must hold while the dword is not the reference (2 ms here, far more than any poll interval) and end
+    // when it becomes it.
+    page[0x100] = 0; page[0x101] = 0;
+    KeMemoryBarrier();
+    n = LvpEmitSdmaPoll(packet, target, 0x600DF00Du, 4);
+    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 64);
+    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 1024);
+    n += LvpEmitSdmaPoll(packet + n, target, 0x600DF00Du, 16384);
+    n += LvpEmitSdmaFence(packet + n, fence, 0x5D3A0001u);
+    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) { GuardLog("liverpool: present copy: SDMA1 took no test, the CP copies"); return; }
+    KeStallExecutionProcessor(2000);
+    early = page[0x101] == 0x5D3A0001u;
+    page[0x100] = 0x600DF00Du;
+    KeMemoryBarrier();
+    for (waited = 0; waited < 200000 && !late; waited += 20) { late = page[0x101] == 0x5D3A0001u; if (!late) KeStallExecutionProcessor(20); }
+    hw->CopyOnSdma = !early && late;
+    GuardLog("liverpool: present copy: SDMA1 wait test: fence before the reference %u, after it %u (%lu us): %s",
+             (unsigned)early, (unsigned)late, waited,
+             hw->CopyOnSdma ? "presents copy on SDMA1" : (late ? "SDMA1 does not wait, the CP copies as before"
+                                                               : "SDMA1 DID NOT END the test, the CP copies as before"));
+}
+
+BOOLEAN LiverpoolPresentOnSdma(_In_ BC250_DEVICE* Device)
+{
+    LVP_HW* hw = Hw(Device);
+    return hw != NULL && hw->Node0Ready && hw->CopyOnSdma && hw->SdmaRunning;
+}
+
+void LiverpoolMarkCopyIb(_Inout_ BC250_DEVICE* Device, ULONGLONG Va, ULONGLONG RootPhysical)
+{
+    LVP_HW* hw = Hw(Device);
+    if (hw != NULL) { hw->CopyIbVa = Va; hw->CopyIbRoot = RootPhysical; }
+}
+
+static NTSTATUS Node0SubmitCopy(_Inout_ LVP_HW* hw, ULONGLONG RootPhysical, ULONGLONG Va, ULONG Bytes, _Out_ ULONG* Seq)
+{
+    ULONG packet[64], n = 0, seq, vmid;
+    const ULONG done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
+
+    vmid = LvpCopyVmid(hw, RootPhysical, done);
+    if (vmid == 0) { InterlockedIncrement(&hw->Node0SdmaBusy); return STATUS_DEVICE_BUSY; }
+    seq = hw->Node0Seq + 1;
+    if (seq == 0) seq = 1;
+    // The job before this one, on either ring: its fence first. Four waits of rising interval, because one wait
+    // gives up after 0xFFF polls: a short job is caught at the fine interval, a long one is still waited for.
+    if (done != hw->Node0Seq) {
+        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 4);
+        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 64);
+        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 1024);
+        n += LvpEmitSdmaPoll(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq, 16384);
+    }
+    // Every submission of this ring starts on its alignment (LvpRingSubmit pads the end), so the position of the
+    // indirect buffer packet is known here: it must end on an eight dword boundary (cik_sdma_ring_emit_ib).
+    while ((n + 4) & 7) packet[n++] = LVP_SDMA_NOP;
+    packet[n++] = LvpSdmaPacket(LVP_SDMA_OPCODE_INDIRECT_BUFFER, 0, vmid & 0xFu);
+    packet[n++] = (ULONG)Va & 0xFFFFFFE0u;
+    packet[n++] = (ULONG)(Va >> 32);
+    packet[n++] = Bytes / 4;
+    n += LvpEmitSdmaFence(packet + n, hw->Node0Fence.Gpu, seq);
+    LvpGartFlush(hw, vmid);                 // the process's page tables as they are now
+    if (!LvpRingSubmit(hw, &hw->Sdma[1], packet, n)) { InterlockedIncrement(&hw->Node0SdmaBusy); return STATUS_DEVICE_BUSY; }
+    hw->CopyVmidSeq[vmid - 2] = seq;
+    hw->Node0Seq = seq;
+    hw->Node0SdmaLast = TRUE;
+    *Seq = seq;
+    if (InterlockedIncrement(&hw->Node0SdmaJobs) <= 6)
+        GuardLog("liverpool: node0: job %lu is a present copy on SDMA1: VMID %lu root 0x%llX, IB 0x%llX, %lu dwords%s", seq, vmid,
+                 RootPhysical, Va, Bytes / 4, done != seq - 1 ? ", behind a running job" : "");
+    return STATUS_SUCCESS;
+}
+
 // ---- node 0: the GFX ring ---------------------------------------------------------------------------------------
 //
 // One job: the directory of its process into VMID 1 and a TLB invalidate (gfx_v7_0_ring_emit_vm_flush), the IB in
@@ -531,6 +653,10 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
     if (Bytes == 0 || (Bytes & 3) != 0 || Bytes / 4 > 0xFFFFFu || (Va & 3) != 0 || RootPhysical == 0 ||
         (RootPhysical & 0xFFFull) != 0 || (Va >> LVP_VM_VA_BITS) != 0)
         return STATUS_INVALID_PARAMETER;
+    if (hw->CopyOnSdma && hw->CopyIbVa == Va && hw->CopyIbRoot == RootPhysical) {
+        hw->CopyIbVa = hw->CopyIbRoot = 0;
+        return Node0SubmitCopy(hw, RootPhysical, Va, Bytes, Seq);
+    }
     done = ((volatile ULONG*)hw->Node0Fence.Va)[0];
     seq = hw->Node0Seq + 1;
     if (seq == 0) seq = 1;
@@ -542,7 +668,7 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
     // a frame; on 2026-12-05 osu! at 7 ms a frame with stutter, Undertale stuttering under D3D9). The wait is the
     // GPU's own now, as in gfx_v7_0_ring_emit_pipeline_sync: the PFP waits in the ring for the last job's fence,
     // then takes the new directory. The submission returns at once and the GPU goes on without the processor.
-    if (done != hw->Node0Seq && RootPhysical != hw->Node0Root) {
+    if (done != hw->Node0Seq && (RootPhysical != hw->Node0Root || hw->Node0SdmaLast)) {
         n += LvpEmitPipelineSync(packet + n, hw->Node0Fence.Gpu, hw->Node0Seq);
         if (InterlockedIncrement(&hw->Node0Chained) <= 4)
             GuardLog("liverpool: node0: job %lu chained behind %lu of another process (pipeline sync in the ring)",
@@ -572,6 +698,7 @@ NTSTATUS LiverpoolNode0Submit(_Inout_ BC250_DEVICE* Device, ULONGLONG RootPhysic
     }
     hw->Node0Seq = seq;
     hw->Node0Root = RootPhysical;
+    hw->Node0SdmaLast = FALSE;
     *Seq = seq;
     if (InterlockedIncrement(&hw->Node0Jobs) <= 8)
         GuardLog("liverpool: node0: job %lu: root 0x%llX, IB 0x%llX, %lu dwords", seq, RootPhysical, Va, Bytes / 4);

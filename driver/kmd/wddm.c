@@ -9230,6 +9230,9 @@ static NTSTATUS Bc250WddmSubmitCommandVirtualImpl(_In_ const HANDLE hAdapter,
             }
             return STATUS_INVALID_PARAMETER;
         }
+        // ps4: a record of version 2 holds SDMA packets: the submission that follows is the one for SDMA1.
+        if (device->Liverpool && ((const UCHAR*)pSubmitCommand->pDmaBufferPrivateData)[4] == 2)
+            LiverpoolMarkCopyIb(device, (ULONGLONG)pSubmitCommand->DmaBufferVirtualAddress, context->RootPhysical);
         if (WddmSubmitHeldHardware(device,wddm,context,
                 pSubmitCommand->DmaBufferVirtualAddress,pSubmitCommand->DmaBufferSize,
                 pSubmitCommand->SubmissionFenceId,node,"present")) {
@@ -11260,6 +11263,11 @@ static NTSTATUS WddmBuildGpuPresent(BC250_WDDM_OBJECT* Context, DXGKARG_PRESENT*
     // Consume the entire aligned DMA buffer, one record/IB. This prevents two
     // Present records being appended while the consumer expects one exact span.
     if (written!=Present->DmaSize/4u) BC250_REFUSE(Bc250GpuPresentWritten,written,va,allocations);
+    // ps4: the copy runs on SDMA1 when the start's test allowed it (liverpool_wddm.c): the same packets, rewritten.
+    // A buffer the rewrite does not recognize stays the CP's and is submitted as before.
+    if (Context->Device->Liverpool && LiverpoolPresentOnSdma(Context->Device) &&
+        Bc250GfxPresentToSdma((unsigned int*)Present->pDmaBuffer, Present->DmaSize/4u) >= 0)
+        ((UCHAR*)record)[4] = 2;            // the record's version word: 2 = SDMA packets (Bc250GfxPresentMatches)
     // Once per Present, on its first pass: a stretch (point sampled) and a DstRect past the destination surface.
     if (!Present->MultipassOffset) {
         if ((LONGLONG)src.Right-src.Left!=(LONGLONG)dst.Right-dst.Left ||
