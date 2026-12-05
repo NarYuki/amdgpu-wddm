@@ -51,6 +51,93 @@ static BOOLEAN RangeIsRam(ULONGLONG Start, ULONGLONG Bytes)
 }
 
 // Level 1. Reads only. PASS means: everything level 2 relies on is as it must be.
+// A start on a chip that an earlier driver instance left hung (a failed TDR and its bugcheck, then a warm reboot
+// through the hypervisor, which resets no GPU block). Measured 2026-12-05: the engines are halted by the bugcheck's
+// quiesce, but SRBM_STATUS reads 0x20020F40, the memory controller's VMC and MCB bits and IH busy, where a clean
+// start reads 0x20000040; the bring-up then passed the GART and never came back from the interrupt ring, and only
+// a power cycle ended that. So before anything is programmed: when those bits stay set for 100 ms, everything this
+// driver owns is halted and reset as cik_gpu_soft_reset does it (GRBM: RLC, GFX, CP, CPF, CPC, CPG; SRBM: GRBM, SEM,
+// both SDMA, IH, and the VMC only when the first pass did not clear it). Never the MC itself and never the display
+// controller: the picture stays. A chip that is still busy afterwards refuses the level, so the start unwinds to
+// the display-only driver instead of hanging.
+static BOOLEAN DirtyIdle(_In_ LVP_HW* Hw, _Out_ ULONG* Srbm)
+{
+    ULONG i;
+    for (i = 0; i < 1000; i++) {
+        *Srbm = LvpRead(Hw, LVP_mmSRBM_STATUS);
+        if (!(*Srbm & LVP_SRBM_STATUS_DIRTY_MASK)) return TRUE;
+        KeStallExecutionProcessor(100);
+    }
+    return FALSE;
+}
+
+static void DirtySrbmReset(_In_ LVP_HW* Hw, ULONG Bits)
+{
+    const ULONG tmp = LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    if (tmp & LVP_SRBM_SOFT_RESET_DC) return;
+    LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, tmp | Bits);
+    (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+    LvpWrite(Hw, LVP_mmSRBM_SOFT_RESET, tmp & ~Bits);
+    (void)LvpRead(Hw, LVP_mmSRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+}
+
+static NTSTATUS LvpDirtyStartReset(_Inout_ LVP_HW* Hw)
+{
+    const ULONG grbm = LVP_GRBM_SOFT_RESET_RLC | LVP_GRBM_SOFT_RESET_GFX | LVP_GRBM_SOFT_RESET_CP |
+                       LVP_GRBM_SOFT_RESET_CPF | LVP_GRBM_SOFT_RESET_CPC | LVP_GRBM_SOFT_RESET_CPG;
+    ULONG before, after, tmp;
+
+    if (DirtyIdle(Hw, &before)) return STATUS_SUCCESS;
+    GuardLog("liverpool: dirty start: SRBM_STATUS 0x%08X stays busy, GRBM 0x%08X, VM fault 0x%08X addr 0x%08X: "
+             "resetting what an earlier instance left", before, LvpRead(Hw, LVP_mmGRBM_STATUS),
+             LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_STATUS), LvpRead(Hw, LVP_mmVM_CONTEXT1_PROTECTION_FAULT_ADDR));
+    // Everything halted first; the bugcheck's quiesce normally did this already.
+    LvpWrite(Hw, LVP_mmIH_RB_CNTL, LvpRead(Hw, LVP_mmIH_RB_CNTL) & ~LVP_IH_RB_CNTL_ENABLE);
+    LvpWrite(Hw, LVP_mmIH_CNTL, LvpRead(Hw, LVP_mmIH_CNTL) & ~LVP_IH_CNTL_ENABLE_INTR);
+    LvpWrite(Hw, LVP_mmCP_ME_CNTL, LVP_CP_ME_CNTL_ME_HALT | LVP_CP_ME_CNTL_PFP_HALT | LVP_CP_ME_CNTL_CE_HALT);
+    LvpWrite(Hw, LVP_mmCP_MEC_CNTL, LVP_CP_MEC_CNTL_ME1_HALT | LVP_CP_MEC_CNTL_ME2_HALT);
+    LvpWrite(Hw, LVP_mmRLC_CNTL, 0);
+    LvpWrite(Hw, LVP_mmSDMA0_F32_CNTL, LvpRead(Hw, LVP_mmSDMA0_F32_CNTL) | LVP_SDMA_F32_CNTL_HALT);
+    LvpWrite(Hw, LVP_mmSDMA0_F32_CNTL + LVP_SDMA1_REGISTER_OFFSET,
+             LvpRead(Hw, LVP_mmSDMA0_F32_CNTL + LVP_SDMA1_REGISTER_OFFSET) | LVP_SDMA_F32_CNTL_HALT);
+    KeStallExecutionProcessor(50);
+    // The latched fault of the application address space, so that a new one can be told from the old.
+    tmp = LvpRead(Hw, LVP_mmVM_CONTEXT1_CNTL2);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, tmp | 1);
+    LvpWrite(Hw, LVP_mmVM_CONTEXT1_CNTL2, tmp & ~1u);
+
+    tmp = LvpRead(Hw, LVP_mmGMCON_DEBUG);
+    LvpWrite(Hw, LVP_mmGMCON_DEBUG, tmp | LVP_GMCON_DEBUG_GFX_STALL | LVP_GMCON_DEBUG_GFX_CLEAR);
+    KeStallExecutionProcessor(100);
+    tmp = LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    LvpWrite(Hw, LVP_mmGRBM_SOFT_RESET, tmp | grbm);
+    (void)LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+    LvpWrite(Hw, LVP_mmGRBM_SOFT_RESET, tmp & ~grbm);
+    (void)LvpRead(Hw, LVP_mmGRBM_SOFT_RESET);
+    KeStallExecutionProcessor(100);
+    DirtySrbmReset(Hw, LVP_SRBM_SOFT_RESET_GRBM | LVP_SRBM_SOFT_RESET_SEM | LVP_SRBM_SOFT_RESET_SDMA |
+                       LVP_SRBM_SOFT_RESET_SDMA1 | LVP_SRBM_SOFT_RESET_IH);
+    tmp = LvpRead(Hw, LVP_mmGMCON_DEBUG);
+    LvpWrite(Hw, LVP_mmGMCON_DEBUG, tmp & ~(LVP_GMCON_DEBUG_GFX_STALL | LVP_GMCON_DEBUG_GFX_CLEAR));
+    KeStallExecutionProcessor(100);
+    if (DirtyIdle(Hw, &after)) {
+        GuardLog("liverpool: dirty start: PASS, SRBM_STATUS 0x%08X -> 0x%08X after the engine and IH reset", before, after);
+        return STATUS_SUCCESS;
+    }
+    GuardLog("liverpool: dirty start: SRBM_STATUS 0x%08X after the engine and IH reset, resetting the VMC", after);
+    DirtySrbmReset(Hw, LVP_SRBM_SOFT_RESET_VMC);
+    if (DirtyIdle(Hw, &after)) {
+        GuardLog("liverpool: dirty start: PASS, SRBM_STATUS 0x%08X -> 0x%08X after the VMC reset", before, after);
+        return STATUS_SUCCESS;
+    }
+    GuardLog("liverpool: dirty start: FAIL, SRBM_STATUS 0x%08X is still busy: this level is refused, a power cycle "
+             "is what resets the chip", after);
+    return STATUS_DEVICE_HARDWARE_ERROR;
+}
+
 NTSTATUS LvpGmcVerify(_Inout_ LVP_HW* Hw)
 {
     const BC250_DEVICE* device = Hw->Device;
@@ -62,6 +149,9 @@ NTSTATUS LvpGmcVerify(_Inout_ LVP_HW* Hw)
     const ULONGLONG framebuffer = (ULONGLONG)device->Post.PhysicAddress.QuadPart;
     ULONGLONG owned;
     NTSTATUS status = STATUS_SUCCESS;
+
+    status = LvpDirtyStartReset(Hw);
+    if (!NT_SUCCESS(status)) return status;
 
     Hw->VramMc = ((ULONGLONG)(location & 0xFFFFu)) << 24;
     Hw->VramCpu = ((ULONGLONG)offset) << 22;

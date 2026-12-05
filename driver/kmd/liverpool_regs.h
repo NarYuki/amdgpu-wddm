@@ -100,6 +100,9 @@
 #define LVP_SRBM_STATUS_MC_BUSY_MASK                    0x00001B00u     // VMC, MCB, MCC, MCD
 #define LVP_SRBM_GFX_CNTL_VMID_SHIFT                    4
 #define LVP_SRBM_SOFT_RESET_DC                          0x00000020u     // the display controller: never set
+#define LVP_SRBM_STATUS_DIRTY_MASK                      0x00021F00u     // the above, MCB non-display and IH busy
+#define LVP_SRBM_SOFT_RESET_IH                          0x00000400u
+#define LVP_SRBM_SOFT_RESET_VMC                         0x00020000u
 #define LVP_SRBM_SOFT_RESET_SDMA1                       0x00000040u
 #define LVP_SRBM_SOFT_RESET_GRBM                        0x00000100u
 #define LVP_SRBM_SOFT_RESET_SEM                         0x00008000u
