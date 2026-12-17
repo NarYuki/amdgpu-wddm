@@ -28,6 +28,12 @@ public:
     IBc250DxvkDevice4 *engine4() const { return engine4_; } // borrowed
     // ps4: the hosted Vulkan instance (the video decoder records its own copies on the engine's queue).
     const BC250_DXVK_VULKAN_INSTANCE &vulkan_instance() const { return instance_.info(); }
+    // ps4: the runtime contexts the hosted ICD submits on (the video decoder makes them wait for UVD on the GPU).
+    unsigned engine_contexts(HANDLE *out, unsigned max) const {
+        unsigned n=0;
+        for (HANDLE c:bridge_.contexts) if (c && n<max) out[n++]=c;
+        return n;
+    }
     // policy_flags: the adapter's resolved BC250_HOST_POLICY_* for the hosted instance.
     HRESULT initialize(const D3D10DDIARG_CREATEDEVICE &args, UINT64 luid,
         PFN_vkGetInstanceProcAddr get, const BC250_DXVK_ENGINE_FUNCS &funcs,
